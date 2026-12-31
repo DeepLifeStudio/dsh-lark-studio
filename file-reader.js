@@ -7,18 +7,21 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import { createWriteStream } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
-import { inflateRawSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { inflateRaw, inflateRawSync } from 'node:zlib'
+
+const inflateRawAsync = promisify(inflateRaw)
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024 // 20 MiB per file
 export const MAX_ATTACHMENTS_PER_REQUEST = 5
 export const DEFAULT_TTL_MS = 30 * 60 * 1000 // 30 minutes
 const MAX_TEXT_CHARS = 28000
 const MAX_TABLE_SAMPLE_ROWS = 25
-const MAX_IMPORT_ROWS = 500
+const MAX_IMPORT_ROWS = 1000
 const MAX_ZIP_ENTRIES = 512
 const MAX_ZIP_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
 
@@ -61,10 +64,12 @@ function stripBom(text) {
 
 /**
  * RFC-4180 compliant CSV/TSV parser supporting quoted fields and multiline cells.
+ * Uses slice-based scanning (avoiding char-by-char concatenation) and optional row cap
+ * while still counting exact total non-empty rows.
  */
-export function parseDelimitedText(rawText, delimiter = null) {
+export function parseDelimitedText(rawText, delimiter = null, options = {}) {
   const text = stripBom(String(rawText || ''))
-  if (!text.trim()) return { headers: [], rows: [], delimiter: ',' }
+  if (!text.trim()) return { headers: [], rows: [], totalRows: 0, delimiter: ',' }
 
   // Sniff delimiter from first line if not specified
   let sep = delimiter
@@ -79,73 +84,119 @@ export function parseDelimitedText(rawText, delimiter = null) {
     else sep = ','
   }
 
-  const matrix = []
+  const maxParsedRows = typeof options.maxParsedRows === 'number' && options.maxParsedRows > 0
+    ? options.maxParsedRows
+    : Infinity
+  const len = text.length
+  const sepCode = sep.charCodeAt(0)
+  let headers = null
+  const rows = []
+  let totalRows = 0
+
   let row = []
-  let cell = ''
+  let rowHasNonEmpty = false
+  let cellStart = 0
+  let cellParts = null
   let inQuotes = false
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          cell += '"'
-          i++
-        } else {
-          inQuotes = false
+  let justClosedQuote = false
+
+  const finishCell = (endIdx) => {
+    let val
+    if (cellParts !== null) {
+      if (endIdx > cellStart) cellParts.push(text.slice(cellStart, endIdx))
+      val = cellParts.join('')
+      cellParts = null
+    } else {
+      val = text.slice(cellStart, endIdx)
+    }
+    if (val !== '') rowHasNonEmpty = true
+    row.push(val)
+    justClosedQuote = false
+  }
+
+  const commitRow = () => {
+    if (!rowHasNonEmpty) {
+      row = []
+      rowHasNonEmpty = false
+      return
+    }
+    if (headers === null) {
+      const seen = new Map()
+      headers = row.map((h, idx) => {
+        const base = String(h || '').trim() || `Column_${idx + 1}`
+        const count = (seen.get(base) || 0) + 1
+        seen.set(base, count)
+        return count === 1 ? base : `${base}_${count}`
+      })
+    } else if (rows.length < maxParsedRows) {
+      const obj = {}
+      let hasValue = false
+      for (let c = 0; c < headers.length; c++) {
+        const val = row[c] !== undefined ? String(row[c]).trim() : ''
+        if (val !== '') hasValue = true
+        obj[headers[c]] = val
+      }
+      if (hasValue) {
+        rows.push(obj)
+        totalRows++
+      }
+    } else {
+      for (let c = 0; c < headers.length; c++) {
+        if (row[c] !== undefined && String(row[c]).trim() !== '') {
+          totalRows++
+          break
         }
-      } else {
-        cell += ch
+      }
+    }
+    row = []
+    rowHasNonEmpty = false
+  }
+
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i)
+    if (inQuotes) {
+      if (code === 34) { // '"'
+        if (i + 1 < len && text.charCodeAt(i + 1) === 34) {
+          if (cellParts === null) cellParts = []
+          cellParts.push(text.slice(cellStart, i + 1))
+          i++
+          cellStart = i + 1
+        } else {
+          if (cellParts === null) cellParts = []
+          if (i > cellStart) cellParts.push(text.slice(cellStart, i))
+          inQuotes = false
+          justClosedQuote = true
+          cellStart = i + 1
+        }
       }
       continue
     }
-    if (ch === '"') {
+    if (code === 34) { // '"'
+      if (cellParts === null) cellParts = []
+      if (i > cellStart) cellParts.push(text.slice(cellStart, i))
       inQuotes = true
-    } else if (ch === sep) {
-      row.push(cell)
-      cell = ''
-    } else if (ch === '\r') {
-      if (text[i + 1] === '\n') i++
-      row.push(cell)
-      if (row.some((v) => v !== '')) matrix.push(row)
-      row = []
-      cell = ''
-    } else if (ch === '\n') {
-      row.push(cell)
-      if (row.some((v) => v !== '')) matrix.push(row)
-      row = []
-      cell = ''
-    } else {
-      cell += ch
+      cellStart = i + 1
+    } else if (code === sepCode) {
+      finishCell(i)
+      cellStart = i + 1
+    } else if (code === 13) { // '\r'
+      finishCell(i)
+      if (i + 1 < len && text.charCodeAt(i + 1) === 10) i++
+      commitRow()
+      cellStart = i + 1
+    } else if (code === 10) { // '\n'
+      finishCell(i)
+      commitRow()
+      cellStart = i + 1
     }
   }
-  if (cell !== '' || row.length > 0) {
-    row.push(cell)
-    if (row.some((v) => v !== '')) matrix.push(row)
+  if (cellStart < len || cellParts !== null || row.length > 0 || justClosedQuote) {
+    finishCell(len)
+    commitRow()
   }
 
-  if (matrix.length === 0) return { headers: [], rows: [], delimiter: sep }
-  const rawHeaders = matrix[0].map((h, idx) => String(h || '').trim() || `Column_${idx + 1}`)
-  const seen = new Map()
-  const headers = rawHeaders.map((h) => {
-    const count = (seen.get(h) || 0) + 1
-    seen.set(h, count)
-    return count === 1 ? h : `${h}_${count}`
-  })
-
-  const rows = []
-  for (let r = 1; r < matrix.length; r++) {
-    const cells = matrix[r]
-    const obj = {}
-    let hasValue = false
-    for (let c = 0; c < headers.length; c++) {
-      const val = cells[c] !== undefined ? String(cells[c]).trim() : ''
-      if (val !== '') hasValue = true
-      obj[headers[c]] = val
-    }
-    if (hasValue) rows.push(obj)
-  }
-
-  return { headers, rows, delimiter: sep }
+  if (!headers) return { headers: [], rows: [], totalRows: 0, delimiter: sep }
+  return { headers, rows, totalRows, delimiter: sep }
 }
 
 /**
@@ -195,18 +246,30 @@ function readZipEntries(buffer) {
     entries.set(name, { method, compressedSize, uncompressedSize, localHeaderOffset })
   }
 
+  const sliceCompressed = (name) => {
+    const meta = entries.get(name)
+    if (!meta) return null
+    const lh = meta.localHeaderOffset
+    if (lh + 30 > buffer.length || buffer.readUInt32LE(lh) !== 0x04034b50) return null
+    const lhNameLen = buffer.readUInt16LE(lh + 26)
+    const lhExtraLen = buffer.readUInt16LE(lh + 28)
+    const dataStart = lh + 30 + lhNameLen + lhExtraLen
+    return { method: meta.method, slice: buffer.subarray(dataStart, dataStart + meta.compressedSize) }
+  }
+
   return {
     getBytes(name) {
-      const meta = entries.get(name)
-      if (!meta) return null
-      const lh = meta.localHeaderOffset
-      if (lh + 30 > buffer.length || buffer.readUInt32LE(lh) !== 0x04034b50) return null
-      const lhNameLen = buffer.readUInt16LE(lh + 26)
-      const lhExtraLen = buffer.readUInt16LE(lh + 28)
-      const dataStart = lh + 30 + lhNameLen + lhExtraLen
-      const slice = buffer.subarray(dataStart, dataStart + meta.compressedSize)
-      if (meta.method === 0) return slice
-      if (meta.method === 8) return inflateRawSync(slice)
+      const entry = sliceCompressed(name)
+      if (!entry) return null
+      if (entry.method === 0) return entry.slice
+      if (entry.method === 8) return inflateRawSync(entry.slice)
+      return null
+    },
+    async getBytesAsync(name) {
+      const entry = sliceCompressed(name)
+      if (!entry) return null
+      if (entry.method === 0) return entry.slice
+      if (entry.method === 8) return await inflateRawAsync(entry.slice)
       return null
     },
     keys() {
@@ -216,7 +279,9 @@ function readZipEntries(buffer) {
 }
 
 function decodeXmlEntities(str) {
-  return String(str || '')
+  const s = String(str || '')
+  if (!s || s.indexOf('&') === -1) return s
+  return s
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&')
@@ -235,12 +300,9 @@ function colRefToIndex(ref) {
   return Math.max(0, idx - 1)
 }
 
-export function parseXlsxBuffer(buffer) {
-  const zip = readZipEntries(buffer)
+function parseXlsxXmlStrings(ssXml, sheetXml, sheetCount, options = {}) {
   const sharedStrings = []
-  const ssBytes = zip.getBytes('xl/sharedStrings.xml')
-  if (ssBytes) {
-    const ssXml = ssBytes.toString('utf8')
+  if (ssXml) {
     const siMatches = ssXml.match(/<si\b[^>]*>[\s\S]*?<\/si>/g) || []
     for (const si of siMatches) {
       const texts = [...si.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => decodeXmlEntities(m[1]))
@@ -248,26 +310,20 @@ export function parseXlsxBuffer(buffer) {
     }
   }
 
-  const sheetFiles = zip
-    .keys()
-    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
-    .sort((a, b) => {
-      const na = parseInt(a.match(/\d+/)?.[0] || '0', 10)
-      const nb = parseInt(b.match(/\d+/)?.[0] || '0', 10)
-      return na - nb
-    })
-
-  if (sheetFiles.length === 0) {
-    return { headers: [], rows: [], sheetCount: 0 }
-  }
-
-  // Parse the primary (first) sheet into structured rows
-  const xml = zip.getBytes(sheetFiles[0])?.toString('utf8') || ''
-  const rowMatches = xml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) || []
+  const maxParsedRows = typeof options.maxParsedRows === 'number' && options.maxParsedRows > 0
+    ? options.maxParsedRows
+    : Infinity
+  const rowMatches = sheetXml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) || []
   const matrix = []
   let maxCols = 0
+  let extraNonEmptyRows = 0
 
   for (const rowXml of rowMatches) {
+    // Once we have header + maxParsedRows data rows, count remaining non-empty rows cheaply
+    if (matrix.length >= maxParsedRows + 1) {
+      if (/<(?:v|t)\b[^>]*>[^<\s]/.test(rowXml)) extraNonEmptyRows++
+      continue
+    }
     const rowArr = []
     const cellMatches = rowXml.match(/<c\b[^>]*>[\s\S]*?<\/c>|<c\b[^>]*\/>/g) || []
     for (const cellXml of cellMatches) {
@@ -301,7 +357,7 @@ export function parseXlsxBuffer(buffer) {
     }
   }
 
-  if (matrix.length === 0) return { headers: [], rows: [], sheetCount: sheetFiles.length }
+  if (matrix.length === 0) return { headers: [], rows: [], totalRows: 0, sheetCount }
   const firstRow = matrix[0]
   const headers = []
   const seen = new Map()
@@ -324,12 +380,59 @@ export function parseXlsxBuffer(buffer) {
     if (hasValue) rows.push(obj)
   }
 
-  return { headers, rows, sheetCount: sheetFiles.length }
+  return { headers, rows, totalRows: rows.length + extraNonEmptyRows, sheetCount }
 }
 
-function parseDocxBuffer(buffer) {
+export function parseXlsxBuffer(buffer, options = {}) {
   const zip = readZipEntries(buffer)
-  const docBytes = zip.getBytes('word/document.xml')
+  const sheetFiles = zip
+    .keys()
+    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/\d+/)?.[0] || '0', 10)
+      const nb = parseInt(b.match(/\d+/)?.[0] || '0', 10)
+      return na - nb
+    })
+
+  if (sheetFiles.length === 0) {
+    return { headers: [], rows: [], totalRows: 0, sheetCount: 0 }
+  }
+
+  const ssXml = zip.getBytes('xl/sharedStrings.xml')?.toString('utf8') || ''
+  const sheetXml = zip.getBytes(sheetFiles[0])?.toString('utf8') || ''
+  return parseXlsxXmlStrings(ssXml, sheetXml, sheetFiles.length, options)
+}
+
+async function parseXlsxBufferAsync(buffer, options = {}) {
+  const zip = readZipEntries(buffer)
+  const sheetFiles = zip
+    .keys()
+    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/\d+/)?.[0] || '0', 10)
+      const nb = parseInt(b.match(/\d+/)?.[0] || '0', 10)
+      return na - nb
+    })
+
+  if (sheetFiles.length === 0) {
+    return { headers: [], rows: [], totalRows: 0, sheetCount: 0 }
+  }
+
+  const [ssBytes, sheetBytes] = await Promise.all([
+    zip.getBytesAsync('xl/sharedStrings.xml'),
+    zip.getBytesAsync(sheetFiles[0]),
+  ])
+  return parseXlsxXmlStrings(
+    ssBytes?.toString('utf8') || '',
+    sheetBytes?.toString('utf8') || '',
+    sheetFiles.length,
+    options,
+  )
+}
+
+async function parseDocxBufferAsync(buffer) {
+  const zip = readZipEntries(buffer)
+  const docBytes = await zip.getBytesAsync('word/document.xml')
   if (!docBytes) return ''
   const xml = docBytes.toString('utf8')
   const extractParagraphText = (pXml) =>
@@ -361,7 +464,7 @@ function parseDocxBuffer(buffer) {
   return lines.join('\n')
 }
 
-function parsePptxBuffer(buffer) {
+async function parsePptxBufferAsync(buffer) {
   const zip = readZipEntries(buffer)
   const slides = zip
     .keys()
@@ -371,9 +474,10 @@ function parsePptxBuffer(buffer) {
       const nb = parseInt(b.match(/\d+/)?.[0] || '0', 10)
       return na - nb
     })
+  const slideBuffers = await Promise.all(slides.map((s) => zip.getBytesAsync(s)))
   const sections = []
-  for (let i = 0; i < slides.length; i++) {
-    const xml = zip.getBytes(slides[i])?.toString('utf8') || ''
+  for (let i = 0; i < slideBuffers.length; i++) {
+    const xml = slideBuffers[i]?.toString('utf8') || ''
     const texts = [...xml.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g)]
       .map((m) => decodeXmlEntities(m[1]).trim())
       .filter(Boolean)
@@ -432,16 +536,40 @@ function inferColumnHints(headers, rows) {
   })
 }
 
-function formatTablePromptText(name, headers, rows) {
+function formatTablePromptText(name, headers, rows, totalRowsOverride) {
+  const totalRows = typeof totalRowsOverride === 'number' ? totalRowsOverride : rows.length
   const hints = inferColumnHints(headers, rows)
   const sample = rows.slice(0, MAX_TABLE_SAMPLE_ROWS)
+  const limitNote = totalRows > MAX_IMPORT_ROWS
+    ? ` (auto-import limit: first ${MAX_IMPORT_ROWS} rows on Base creation)`
+    : ''
   const lines = [
-    `Spreadsheet "${name}": ${rows.length} data rows, ${headers.length} columns.`,
+    `Spreadsheet "${name}": ${totalRows} data rows, ${headers.length} columns${limitNote}.`,
     `Columns: ${hints.map((h) => (h.sampleOptions ? `${h.name} (${h.type}: ${h.sampleOptions.join('/')})` : `${h.name} (${h.type})`)).join(', ')}`,
-    `Sample rows (first ${sample.length} of ${rows.length}):`,
+    `Sample rows (first ${sample.length} of ${totalRows}):`,
     JSON.stringify(sample),
   ]
   return clipText(lines.join('\n')).text
+}
+
+function buildTablePayload(name, parsed, mime, size) {
+  const totalRows = typeof parsed.totalRows === 'number' ? parsed.totalRows : parsed.rows.length
+  const importRows = Math.min(totalRows, MAX_IMPORT_ROWS)
+  const truncatedRows = Math.max(0, totalRows - MAX_IMPORT_ROWS)
+  return {
+    kind: 'table',
+    mime,
+    size,
+    headers: parsed.headers,
+    rows: parsed.rows.slice(0, MAX_IMPORT_ROWS),
+    totalRows,
+    importRows,
+    importLimit: MAX_IMPORT_ROWS,
+    truncatedRows,
+    previewMeta: `${totalRows}行 · ${parsed.headers.length}列`,
+    previewMetaEn: `${totalRows} rows · ${parsed.headers.length} cols`,
+    promptText: formatTablePromptText(name, parsed.headers, parsed.rows, totalRows),
+  }
 }
 
 export function createFileStaging(options = {}) {
@@ -449,9 +577,12 @@ export function createFileStaging(options = {}) {
   const maxBytes = options.maxBytes || MAX_UPLOAD_BYTES
   const ttlMs = options.ttlMs || DEFAULT_TTL_MS
   const records = new Map()
+  let dirReady = false
 
   async function ensureDir() {
+    if (dirReady) return
     await mkdir(rootDir, { recursive: true })
+    dirReady = true
   }
 
   function isExpired(item, now = Date.now()) {
@@ -477,9 +608,8 @@ export function createFileStaging(options = {}) {
     await Promise.all(expired.map((id) => removeItem(id)))
   }
 
-  async function inspectAndParse(filePath, name, declaredMime) {
+  async function inspectAndParseBuffer(buf, name, declaredMime) {
     const ext = extname(name).toLowerCase()
-    const buf = await readFile(filePath)
     const size = buf.byteLength
 
     if (IMAGE_EXTS.has(ext) || String(declaredMime || '').startsWith('image/')) {
@@ -495,37 +625,26 @@ export function createFileStaging(options = {}) {
     }
 
     if (CSV_EXTS.has(ext)) {
-      const parsed = parseDelimitedText(buf.toString('utf8'), ext === '.tsv' ? '\t' : null)
-      return {
-        kind: 'table',
-        mime: declaredMime || 'text/csv',
-        size,
-        headers: parsed.headers,
-        rows: parsed.rows.slice(0, MAX_IMPORT_ROWS),
-        totalRows: parsed.rows.length,
-        previewMeta: `${parsed.rows.length}行 · ${parsed.headers.length}列`,
-        previewMetaEn: `${parsed.rows.length} rows · ${parsed.headers.length} cols`,
-        promptText: formatTablePromptText(name, parsed.headers, parsed.rows),
-      }
+      const parsed = parseDelimitedText(
+        buf.toString('utf8'),
+        ext === '.tsv' ? '\t' : null,
+        { maxParsedRows: MAX_IMPORT_ROWS },
+      )
+      return buildTablePayload(name, parsed, declaredMime || 'text/csv', size)
     }
 
     if (ext === '.xlsx') {
-      const parsed = parseXlsxBuffer(buf)
-      return {
-        kind: 'table',
-        mime: declaredMime || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      const parsed = await parseXlsxBufferAsync(buf, { maxParsedRows: MAX_IMPORT_ROWS })
+      return buildTablePayload(
+        name,
+        parsed,
+        declaredMime || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         size,
-        headers: parsed.headers,
-        rows: parsed.rows.slice(0, MAX_IMPORT_ROWS),
-        totalRows: parsed.rows.length,
-        previewMeta: `${parsed.rows.length}行 · ${parsed.headers.length}列`,
-        previewMetaEn: `${parsed.rows.length} rows · ${parsed.headers.length} cols`,
-        promptText: formatTablePromptText(name, parsed.headers, parsed.rows),
-      }
+      )
     }
 
     if (ext === '.docx') {
-      const docText = parseDocxBuffer(buf)
+      const docText = await parseDocxBufferAsync(buf)
       const clipped = clipText(docText)
       return {
         kind: 'document',
@@ -537,7 +656,7 @@ export function createFileStaging(options = {}) {
     }
 
     if (ext === '.pptx') {
-      const slideText = parsePptxBuffer(buf)
+      const slideText = await parsePptxBufferAsync(buf)
       const clipped = clipText(slideText)
       return {
         kind: 'document',
@@ -613,6 +732,7 @@ export function createFileStaging(options = {}) {
     const filePath = join(rootDir, `${id}${ext}`)
 
     let totalBytes = 0
+    const chunks = []
     const ws = createWriteStream(filePath)
     ws.on('error', () => {})
     try {
@@ -645,6 +765,7 @@ export function createFileStaging(options = {}) {
           err.statusCode = 413
           throw err
         }
+        chunks.push(buf)
         if (!ws.write(buf)) {
           await new Promise((resolve, reject) => {
             ws.once('drain', resolve)
@@ -664,7 +785,8 @@ export function createFileStaging(options = {}) {
         throw err
       }
 
-      const parsed = await inspectAndParse(filePath, safeName, mime)
+      const fullBuffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes)
+      const parsed = await inspectAndParseBuffer(fullBuffer, safeName, mime)
       const entry = {
         id,
         name: safeName,
@@ -682,6 +804,9 @@ export function createFileStaging(options = {}) {
         previewMeta: entry.previewMeta,
         previewMetaEn: entry.previewMetaEn || entry.previewMeta,
         totalRows: entry.totalRows || 0,
+        importRows: entry.importRows || 0,
+        importLimit: entry.importLimit || 0,
+        truncatedRows: entry.truncatedRows || 0,
         headers: entry.headers || undefined,
       }
     } catch (err) {
@@ -713,6 +838,7 @@ export function createFileStaging(options = {}) {
   }
 
   async function dispose() {
+    dirReady = false
     const ids = [...records.keys()]
     await Promise.all(ids.map((id) => removeItem(id)))
     await rm(rootDir, { recursive: true, force: true }).catch(() => {})

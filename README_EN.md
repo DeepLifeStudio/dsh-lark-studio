@@ -123,7 +123,7 @@ The plugin adds **Lark Workbench** to the DSH main sidebar, conversation view, a
 
 ### Prerequisites
 
-- DeepSeek Harness `>= 0.2.2-rc.1 < 0.3.0-0`
+- DeepSeek Harness `>= 0.2.2-rc.1 < 0.5.0-0`
 
 > No pre-installed Node.js or global `lark-cli` is required: the plugin bundles and bootstraps `@larksuite/cli` automatically on first open.
 

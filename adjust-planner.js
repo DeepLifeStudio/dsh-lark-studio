@@ -3,7 +3,7 @@
  * Supports full multi-turn conversation history and dynamic model routing.
  */
 
-import { collectText, parsePlanText, resolveLang, withTimeout } from './planner.js'
+import { cleanReplyText, collectText, parsePlanText, resolveLang, withTimeout } from './planner.js'
 
 const EN_ADJUST_DIRECTIVE = `
 
@@ -50,7 +50,13 @@ const SYSTEM_PROMPT = `你是一个专业的飞书多维表格 AI 助手。用�
 当用户提问（例如：“表里现在有哪些数据”、“有哪些任务未开始”、“权限是怎么设置的”、“刚刚加了什么”、“这张表现在有哪些列”等），绝对不要返回空 ops，而是输出：
 {
   "type": "answer",
-  "reply": "结合上下文提供的表格结构、字段定义以及当前表的前 50 条真实数据记录，直接进行计算、汇总、分析，用清晰自然、有条理的人话详细回答用户的疑问。"
+  "reply": "结合上下文提供的表格结构、字段定义以及当前表的真实数据记录，直接进行计算、汇总、分析，用清晰自然、有条理的人话详细回答用户的疑问。若数据记录标记为「仅抽样前 N 条 / 仍有更多记录」，统计汇总时必须如实说明仅基于前 N 条样本，不得当作全表总数。若 reply 中包含 Markdown 表格，务必在表格前后加 \\n\\n 并在每一行之间使用 \\n 换行，严禁把多行表格压在同一行里。"
+}
+
+【格式三：转交飞书协同（当用户明确要求发飞书消息/邮件、创建日程/待办、搜索同事/群聊、查审批或结合表中某几行执行飞书协同动作时）】：
+{
+  "type": "collab",
+  "instruction": "结合用户原话与表内真实信息（如具体人名、任务标题、截止日期等）整理后的完整飞书协同指令"
 }
 
 可用的改动操作（用于 ops 数组）：
@@ -184,9 +190,18 @@ export function sanitizeOps(raw, instruction = '', history = [], langInput = 'zh
     }
   }
 
-  const replyText = String(
+  const replyText = cleanReplyText(String(
     raw.reply || raw.text || raw.message || raw.answer || raw.explanation || raw.content || raw.desc || ''
-  ).trim()
+  ))
+
+  if (raw.type === 'collab') {
+    return {
+      ok: true,
+      type: 'collab',
+      instruction: String(raw.instruction || instruction || '').trim(),
+      ops: [],
+    }
+  }
 
   // Answer mode: conversational reply without table mutation
   if (raw.type === 'answer' || (!Array.isArray(raw.ops) && replyText)) {
@@ -435,7 +450,7 @@ export function sanitizeOps(raw, instruction = '', history = [], langInput = 'zh
   return {
     ok: true,
     type: 'ops',
-    reply: typeof raw.reply === 'string' ? raw.reply.trim() : undefined,
+    reply: typeof raw.reply === 'string' ? cleanReplyText(raw.reply) : undefined,
     ops,
   }
 }
@@ -476,7 +491,7 @@ export function createAdjustPlanner({ ctx, config = {} }) {
       }
       return { record_id: id, fields: bag }
     })
-    return JSON.stringify(formatted, null, 2)
+    return JSON.stringify(formatted)
   }
 
   function context(schema, live) {
@@ -495,13 +510,16 @@ export function createAdjustPlanner({ ctx, config = {} }) {
     if (live && live.ok) {
       const rowCount = Array.isArray(live.rows) ? live.rows.length : 0
       const tableName = live.table || '当前活动表'
-      liveRecordsText = `\n\n【表「${tableName}」当前前 50 条真实数据记录（共 ${rowCount} 条）】：\n${formatLiveRecords(live)}`
+      const sampleScope = live.more
+        ? `仅抽样前 ${rowCount} 条，表中仍有更多记录未在此切片中`
+        : `共 ${rowCount} 条，已包含全表全部记录`
+      liveRecordsText = `\n\n【表「${tableName}」当前真实数据记录（${sampleScope}）】：\n${formatLiveRecords(live)}`
     }
 
-    return `表格结构定义：\n${JSON.stringify({ tables }, null, 2)}${liveRecordsText}`
+    return `表格结构定义：\n${JSON.stringify({ tables })}${liveRecordsText}`
   }
 
-  async function ask(messages, signal, temperature = 0.2, customRoute, lang = 'zh') {
+  async function ask(messages, signal, temperature = 0.2, customRoute, lang = 'zh', onDelta) {
     const { provider, model } = route(customRoute)
     const system = lang === 'en' ? `${SYSTEM_PROMPT}${EN_ADJUST_DIRECTIVE}` : SYSTEM_PROMPT
     return collectText(
@@ -513,6 +531,7 @@ export function createAdjustPlanner({ ctx, config = {} }) {
         temperature,
         signal,
       }),
+      onDelta,
     )
   }
 
@@ -603,7 +622,7 @@ export function createAdjustPlanner({ ctx, config = {} }) {
 
     const guard = withTimeout(signal, actualTimeout)
     try {
-      const replyRawText = await ask(messages, guard.signal, 0.2, customRoute, lang)
+      const replyRawText = await ask(messages, guard.signal, 0.2, customRoute, lang, options.onDelta)
       let raw = parsePlanText(replyRawText)
       if (!raw && replyRawText && replyRawText.trim() && !replyRawText.trim().startsWith('{')) {
         return {
@@ -631,6 +650,7 @@ export function createAdjustPlanner({ ctx, config = {} }) {
           0,
           customRoute,
           lang,
+          options.onDelta,
         )
         raw = parsePlanText(retryText)
         if (!raw && retryText && retryText.trim() && !retryText.trim().startsWith('{')) {

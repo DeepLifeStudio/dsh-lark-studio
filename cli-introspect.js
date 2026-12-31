@@ -321,15 +321,48 @@ export function normalizeCliArgv(argv, skillName, helpMeta = null) {
   return out
 }
 
+function raceSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    const err = new Error('The operation was aborted')
+    err.name = 'AbortError'
+    return Promise.reject(err)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('The operation was aborted')
+      err.name = 'AbortError'
+      reject(err)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 export function createCliIntrospector({ invoke, runJson, getCliPath }) {
   const helpCache = new Map()
   const schemaCache = new Map()
   const skillDocCache = new Map()
+  const helpInflight = new Map()
+  const schemaInflight = new Map()
+  const skillDocInflight = new Map()
 
   function clearCaches() {
     helpCache.clear()
     schemaCache.clear()
     skillDocCache.clear()
+    helpInflight.clear()
+    schemaInflight.clear()
+    skillDocInflight.clear()
   }
 
   async function resolveCliKey() {
@@ -347,20 +380,23 @@ export function createCliIntrospector({ invoke, runJson, getCliPath }) {
     const cliKey = await resolveCliKey()
     const cacheKey = `${cliKey}:${prefix.key}`
     if (helpCache.has(cacheKey)) return helpCache.get(cacheKey)
+    if (helpInflight.has(cacheKey)) return await raceSignal(helpInflight.get(cacheKey), signal)
 
     const helpArgs = [...argv.slice(0, prefix.prefixLen), '--help']
-    const res = await invoke(helpArgs, signal).catch(() => null)
-    const stdout = res?.stdout?.trim() || ''
-    if (!res || res.exitCode !== 0 || !stdout) {
-      // Fallback: if 3-token command failed `--help`, maybe token 2 wasn't a subcommand? No, prefix rule handles `-` already;
-      // some raw commands use 2 tokens where token 2 isn't a valid method, so don't cache hard errors permanently.
-      return null
-    }
-    const parsed = parseHelpMetadata(stdout)
-    // Support 2-token `domain +shortcut` or top-level command even if parsed has no explicit Risk in minimal test mocks?
-    // Fail-closed security: only trust commands whose `--help` explicitly reports `Risk: read | write | high-risk-write`.
-    helpCache.set(cacheKey, parsed)
-    return parsed
+    const task = (async () => {
+      const res = await invoke(helpArgs, undefined).catch(() => null)
+      const stdout = res?.stdout?.trim() || ''
+      if (!res || res.exitCode !== 0 || !stdout) {
+        return null
+      }
+      const parsed = parseHelpMetadata(stdout)
+      helpCache.set(cacheKey, parsed)
+      return parsed
+    })().finally(() => {
+      if (helpInflight.get(cacheKey) === task) helpInflight.delete(cacheKey)
+    })
+    helpInflight.set(cacheKey, task)
+    return await raceSignal(task, signal)
   }
 
   async function inspectSchema(dotPath, signal) {
@@ -371,16 +407,25 @@ export function createCliIntrospector({ invoke, runJson, getCliPath }) {
     const cliKey = await resolveCliKey()
     const cacheKey = `${cliKey}:${clean}`
     if (schemaCache.has(cacheKey)) return schemaCache.get(cacheKey)
-    const res = await runJson(['schema', clean], signal).catch((err) => ({ ok: false, message: String(err?.message || err) }))
-    if (res && res.ok && res.value) {
-      schemaCache.set(cacheKey, { ok: true, dotPath: clean, schema: res.value })
-      return schemaCache.get(cacheKey)
-    }
-    return {
-      ok: false,
-      dotPath: clean,
-      message: res?.message || `Failed to inspect schema ${clean}`,
-    }
+    if (schemaInflight.has(cacheKey)) return await raceSignal(schemaInflight.get(cacheKey), signal)
+
+    const task = (async () => {
+      const res = await runJson(['schema', clean], undefined).catch((err) => ({ ok: false, message: String(err?.message || err) }))
+      if (res && res.ok && res.value) {
+        const entry = { ok: true, dotPath: clean, schema: res.value }
+        schemaCache.set(cacheKey, entry)
+        return entry
+      }
+      return {
+        ok: false,
+        dotPath: clean,
+        message: res?.message || `Failed to inspect schema ${clean}`,
+      }
+    })().finally(() => {
+      if (schemaInflight.get(cacheKey) === task) schemaInflight.delete(cacheKey)
+    })
+    schemaInflight.set(cacheKey, task)
+    return await raceSignal(task, signal)
   }
 
   async function readSkillDoc(skillName, relativePath, signal, depth = 0) {
@@ -401,23 +446,30 @@ export function createCliIntrospector({ invoke, runJson, getCliPath }) {
     const cliKey = await resolveCliKey()
     const cacheKey = `${cliKey}:${targetSkill}:${cleanRel || 'SKILL.md'}`
     if (skillDocCache.has(cacheKey)) return skillDocCache.get(cacheKey)
+    if (skillDocInflight.has(cacheKey)) return await raceSignal(skillDocInflight.get(cacheKey), signal)
 
     const args = cleanRel ? ['skills', 'read', targetSkill, cleanRel] : ['skills', 'read', targetSkill]
-    const raw = await invoke(args, signal).catch(() => null)
-    if (!raw || raw.exitCode !== 0 || !raw.stdout?.trim()) return null
-    let text = raw.stdout.trim()
+    const task = (async () => {
+      const raw = await invoke(args, undefined).catch(() => null)
+      if (!raw || raw.exitCode !== 0 || !raw.stdout?.trim()) return null
+      let text = raw.stdout.trim()
 
-    // Automatically resolve alias skills when reading root SKILL.md (e.g. lark-note -> ../lark-meeting/SKILL.md)
-    if (!cleanRel && text.length < 900) {
-      const aliasMatch = text.match(/\.\.\/(lark-[a-z0-9-]+)\/SKILL\.md/)
-      if (aliasMatch && aliasMatch[1] !== targetSkill) {
-        const targetText = await readSkillDoc(aliasMatch[1], '', signal, depth + 1)
-        if (targetText) text = targetText
+      // Automatically resolve alias skills when reading root SKILL.md (e.g. lark-note -> ../lark-meeting/SKILL.md)
+      if (!cleanRel && text.length < 900) {
+        const aliasMatch = text.match(/\.\.\/(lark-[a-z0-9-]+)\/SKILL\.md/)
+        if (aliasMatch && aliasMatch[1] !== targetSkill) {
+          const targetText = await readSkillDoc(aliasMatch[1], '', undefined, depth + 1)
+          if (targetText) text = targetText
+        }
       }
-    }
 
-    skillDocCache.set(cacheKey, text)
-    return text
+      skillDocCache.set(cacheKey, text)
+      return text
+    })().finally(() => {
+      if (skillDocInflight.get(cacheKey) === task) skillDocInflight.delete(cacheKey)
+    })
+    skillDocInflight.set(cacheKey, task)
+    return await raceSignal(task, signal)
   }
 
   /**
@@ -568,9 +620,19 @@ export function createCliIntrospector({ invoke, runJson, getCliPath }) {
     const issues = []
     let allReadonlySafe = true
 
-    for (let idx = 0; idx < steps.length; idx++) {
-      const rawStep = steps[idx]
-      const basicNorm = normalizeCliArgv(rawStep, skillName)
+    const preNormalized = steps.map((rawStep) => normalizeCliArgv(rawStep, skillName))
+    const uniquePrefixes = new Map()
+    for (const basicNorm of preNormalized) {
+      if (!isWellFormedSkillArgv(basicNorm) || basicNorm.some(isPlaceholderToken)) continue
+      const prefix = extractSubcommandPrefix(basicNorm)
+      if (prefix && !uniquePrefixes.has(prefix.key)) uniquePrefixes.set(prefix.key, basicNorm)
+    }
+    if (uniquePrefixes.size > 1) {
+      await Promise.all([...uniquePrefixes.values()].map((argv) => inspectCommand(argv, signal).catch(() => null)))
+    }
+
+    for (let idx = 0; idx < preNormalized.length; idx++) {
+      const basicNorm = preNormalized[idx]
       if (!isWellFormedSkillArgv(basicNorm)) {
         issues.push(`Step ${idx + 1} is empty or malformed.`)
         allReadonlySafe = false

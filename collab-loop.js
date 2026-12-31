@@ -371,7 +371,7 @@ export function createCollabRunner({
     const payloadForModel = adaptBrandData(rawPayload, brand)
     const payloadText = typeof payloadForModel === 'string'
       ? payloadForModel
-      : JSON.stringify(payloadForModel ?? {}, null, 2)
+      : JSON.stringify(payloadForModel ?? {})
     const brandHint = brand === 'lark'
       ? 'Use larksuite.com for Lark URLs (never feishu.cn or larkoffice.com), and preserve query parameters (such as lk_unique=true) verbatim.'
       : 'Preserve returned URLs and query parameters (such as lk_unique=true) verbatim.'
@@ -434,6 +434,20 @@ export function createCollabRunner({
 
     const stepOutputs = []
     const stepErrors = []
+
+    // Pre-warm unique command `--help` metadata concurrently before sequential execution
+    const seenKeys = new Set()
+    const prewarmSteps = []
+    for (const s of stepsToRun) {
+      const key = s.slice(0, 3).join(' ')
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key)
+        prewarmSteps.push(s)
+      }
+    }
+    if (prewarmSteps.length > 1) {
+      await Promise.all(prewarmSteps.map((s) => introspect.inspectCommand(s, signal).catch(() => null)))
+    }
 
     for (let idx = 0; idx < stepsToRun.length; idx++) {
       let activeArgv = [...stepsToRun[idx]]
@@ -519,6 +533,11 @@ export function createCollabRunner({
     if (name === 'read_skill') {
       const skill = String(args.skill || state.activeSkillName || '').trim()
       if (skill) state.activeSkillName = skill
+      const lbl = skill ? skillLabel(skill, state.activeLang, skill, skill) : (isEn ? 'Feishu' : '飞书')
+      state.onDelta?.({
+        type: 'status',
+        text: isEn ? `Checking ${lbl} capabilities…` : `正在了解「${lbl}」能力…`,
+      })
       const doc = await introspect.readSkillDoc(skill, args.path, signal)
       if (!doc) {
         return {
@@ -575,6 +594,11 @@ export function createCollabRunner({
     if (name === 'run_readonly') {
       const argSkill = String(args.skill || state.activeSkillName || '').trim()
       if (argSkill) state.activeSkillName = argSkill
+      const lbl = argSkill ? skillLabel(argSkill, state.activeLang, argSkill, argSkill) : (isEn ? 'Feishu' : '飞书')
+      state.onDelta?.({
+        type: 'status',
+        text: isEn ? `Querying ${lbl}…` : `正在查询「${lbl}」数据…`,
+      })
       const rawArgv = Array.isArray(args.argv) ? args.argv : []
       // Strip `--as` & collapse `--bool true/false` after peeking `--help` if available
       const preNorm = introspect.normalizeCliArgv(rawArgv, argSkill)
@@ -643,7 +667,7 @@ export function createCollabRunner({
         brand,
       )
       state.lastData = cleaned
-      const outStr = typeof cleaned === 'string' ? cleaned : JSON.stringify(cleaned ?? {}, null, 2)
+      const outStr = typeof cleaned === 'string' ? cleaned : JSON.stringify(cleaned ?? {})
       return {
         isError: false,
         resultText: outStr.slice(0, 14000),
@@ -715,13 +739,14 @@ export function createCollabRunner({
 
   async function runCollab({ instruction, history = [], model, provider, activeLang, isEn, attachmentContext, imageBlocks = [], onDelta }, signal) {
     const text = instruction || ''
-    const scopesInfo = await getScopes(signal)
+    const hasLlmStream = Boolean(ctx.llm && typeof ctx.llm.stream === 'function')
+    const [scopesInfo, officialSkills] = await Promise.all([
+      getScopes(signal),
+      hasLlmStream ? readOfficialSkillsCatalog(signal).catch(() => []) : Promise.resolve([]),
+    ])
     const brand = scopesInfo.brand || (await resolveEffectiveBrand(signal))
-    const officialSkills = (ctx.llm && typeof ctx.llm.stream === 'function')
-      ? await readOfficialSkillsCatalog(signal).catch(() => [])
-      : []
 
-    if (!ctx.llm || typeof ctx.llm.stream !== 'function') {
+    if (!hasLlmStream) {
       return {
         ok: true,
         type: 'collab',
@@ -767,6 +792,7 @@ export function createCollabRunner({
       scopesInfo,
       activeSkillName: '',
       lastData: null,
+      onDelta,
     }
 
     const plainForwarder = createPlainReplyForwarder(onDelta)
@@ -801,8 +827,12 @@ export function createCollabRunner({
         })
 
         let pendingTerminal = null
-        for (const call of turn.toolCalls) {
+        const PARALLELIZABLE_TOOLS = new Set(['read_skill', 'inspect_cli', 'run_readonly'])
+        const calls = turn.toolCalls
+        let cursor = 0
+        while (cursor < calls.length) {
           if (pendingTerminal) {
+            const call = calls[cursor++]
             // Keep DeepSeek Messages history valid if a batch contains trailing calls after a terminal result
             messages.push({
               role: 'tool',
@@ -813,6 +843,68 @@ export function createCollabRunner({
             })
             continue
           }
+
+          // Collect a maximal contiguous slice of read-only / introspection calls to run concurrently
+          if (PARALLELIZABLE_TOOLS.has(calls[cursor].name)) {
+            const batch = []
+            while (cursor < calls.length && PARALLELIZABLE_TOOLS.has(calls[cursor].name)) {
+              batch.push(calls[cursor++])
+            }
+            const batchResults = batch.length === 1
+              ? [await executeToolCall(batch[0].name, tryParseJsonObject(batch[0].arguments) || {}, state, signal)]
+              : await Promise.all(
+                  batch.map((call) => {
+                    const localState = {
+                      ...state,
+                      activeSkillName: state.activeSkillName,
+                      lastData: null,
+                    }
+                    return executeToolCall(call.name, tryParseJsonObject(call.arguments) || {}, localState, signal)
+                      .then((exec) => ({ exec, localState }))
+                  }),
+                )
+
+            for (let bIdx = 0; bIdx < batch.length; bIdx++) {
+              const call = batch[bIdx]
+              const item = batch.length === 1 ? { exec: batchResults[0], localState: null } : batchResults[bIdx]
+              if (pendingTerminal) {
+                messages.push({
+                  role: 'tool',
+                  toolCallId: call.id,
+                  source: { kind: 'tool', callId: call.id },
+                  isError: false,
+                  content: [{ type: 'text', text: 'Skipped because previous tool terminated the turn.' }],
+                })
+                continue
+              }
+              if (item.localState) {
+                if (item.localState.activeSkillName) state.activeSkillName = item.localState.activeSkillName
+                if (item.localState.lastData !== null) state.lastData = item.localState.lastData
+              }
+              const exec = item.exec
+              if (exec.terminal) {
+                pendingTerminal = exec.terminal
+                messages.push({
+                  role: 'tool',
+                  toolCallId: call.id,
+                  source: { kind: 'tool', callId: call.id },
+                  isError: false,
+                  content: [{ type: 'text', text: 'Completed.' }],
+                })
+              } else {
+                messages.push({
+                  role: 'tool',
+                  toolCallId: call.id,
+                  source: { kind: 'tool', callId: call.id },
+                  isError: Boolean(exec.isError),
+                  content: [{ type: 'text', text: String(exec.resultText || '') }],
+                })
+              }
+            }
+            continue
+          }
+
+          const call = calls[cursor++]
           const parsedArgs = tryParseJsonObject(call.arguments) || {}
           const exec = await executeToolCall(call.name, parsedArgs, state, signal)
           if (exec.terminal) {
@@ -877,8 +969,8 @@ export function createCollabRunner({
       ok: true,
       type: 'collab',
       reply: isEn
-        ? 'I could not complete the request within the step limit. Please narrow the target and try again.'
-        : '本次查询步骤较多未能收敛，请补充更具体的目标名称或范围后重试。',
+        ? 'There are quite a few possibilities here—share a more specific name, date range, or chat title and I will narrow it down.'
+        : '这一步涉及的线索比较多，你可以补充更具体的姓名、时间范围或群名，我再继续帮你查。',
       summary: isEn ? 'Completed' : '对话处理完成',
     }
   }

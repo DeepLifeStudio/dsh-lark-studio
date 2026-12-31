@@ -166,7 +166,7 @@ function clip(value, limit = MAX_NAME) {
   return value.trim().replace(/\s+/g, ' ').slice(0, limit)
 }
 
-function cleanReplyText(value) {
+export function cleanReplyText(value) {
   if (typeof value !== 'string') return ''
   return value
     .replace(/\\r\\n|\\n/g, '\n')
@@ -557,8 +557,8 @@ export function createPlanner({ ctx, config = {} }) {
       : ''
     const userPrompt = isRefine
       ? (isEn
-          ? `Current Base draft JSON:\n${JSON.stringify(opts.currentPlan, null, 2)}\n\nRequested modification: ${sentence}${attachPrompt}`
-          : `当前多维表格草稿 JSON：\n${JSON.stringify(opts.currentPlan, null, 2)}\n\n用户的本次修改意见：${sentence}${attachPrompt}`)
+          ? `Current Base draft JSON:\n${JSON.stringify(opts.currentPlan)}\n\nRequested modification: ${sentence}${attachPrompt}`
+          : `当前多维表格草稿 JSON：\n${JSON.stringify(opts.currentPlan)}\n\n用户的本次修改意见：${sentence}${attachPrompt}`)
       : `${sentence}${historySummary}${attachPrompt}${forceHint}`
     const imageBlocks = Array.isArray(opts.imageBlocks) ? opts.imageBlocks : []
     const content = [{ type: 'text', text: userPrompt }, ...imageBlocks]
@@ -650,8 +650,8 @@ export function createPlanner({ ctx, config = {} }) {
           : ''
         const retryPrompt = currentPlan
           ? (isEn
-              ? `Current Base draft JSON:\n${JSON.stringify(currentPlan, null, 2)}\n\nRequested modification: ${text}${attachPrompt}`
-              : `当前多维表格草稿 JSON：\n${JSON.stringify(currentPlan, null, 2)}\n\n用户的本次修改意见：${text}${attachPrompt}`)
+              ? `Current Base draft JSON:\n${JSON.stringify(currentPlan)}\n\nRequested modification: ${text}${attachPrompt}`
+              : `当前多维表格草稿 JSON：\n${JSON.stringify(currentPlan)}\n\n用户的本次修改意见：${text}${attachPrompt}`)
           : `${text}${historySummary}${attachPrompt}${forceHint}`
         const imageBlocks = Array.isArray(opts.imageBlocks) ? opts.imageBlocks : []
         const repairNotice = isEn

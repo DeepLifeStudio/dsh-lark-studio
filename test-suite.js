@@ -2088,7 +2088,11 @@ test('15.3 DSH 原生能力可选注入全分支 (skills / storageDomain 落盘�
     const reg = registeredCliAccounts[0]
     assert.strictEqual(reg.name, 'lark-workbench')
     assert.strictEqual(reg.packageName, 'dsh-lark-studio')
-    assert.strictEqual(reg.cli.ready(), false)
+    assert.strictEqual(reg.cli.ready, undefined, 'CliPathContext 不包含 ready 字段，就绪探测由 prepare.ready 承担')
+    assert.ok(reg.prepare && typeof reg.prepare.ready === 'function' && typeof reg.prepare.run === 'function', 'cliAccounts 应声明符合 DSH 0.4 契约的 prepare 阶段')
+    assert.strictEqual(reg.prepare.phase, 'downloading')
+    assert.deepStrictEqual(reg.prepare.unprepared, { state: 'not-installed' })
+    assert.strictEqual(reg.prepare.ready(), false)
 
     // 校验字典、copy、operations、present 全状态输出
     const makeText = (lang) => (key, vars = {}) => {
@@ -2113,13 +2117,13 @@ test('15.3 DSH 原生能力可选注入全分支 (skills / storageDomain 落盘�
       assert.ok(reg.present({ account: { state: 'connected', appId: 'cli_x', userName: 'Alice' } }, tFn).detail.includes('Alice'))
     }
 
-    // 通过 HTTP 路由触发自动安装后，cliAccount.cli.ready() 变为 true，且调用 handle.refresh()
+    // 通过 HTTP 路由触发自动安装后，cliAccount.prepare.ready() 变为 true，且调用 handle.refresh()
     const installRoute = registeredRoutes.get('/api/dsh-lark/connect/cli/install')
     assert.ok(installRoute, '应注册 /api/dsh-lark/connect/cli/install 路由')
     const installRes = await installRoute.fetch(new Request('http://local/api/dsh-lark/connect/cli/install', { method: 'POST' }))
     const installJson = await installRes.json()
     assert.strictEqual(installJson.ok, true)
-    assert.strictEqual(reg.cli.ready(), true)
+    assert.strictEqual(reg.prepare.ready(), true)
     assert.ok(accountRefreshCount >= 1, 'CLI 安装就绪后应刷新 cliAccounts 状态')
     assert.ok(skillInvalidateCount >= 1, 'CLI 安装就绪后应失效重建 feishu Skill 目录缓存')
     const loadedFallbackSkill = await registeredSkillProviders[0].get(skillObs.candidates[0], {})
@@ -4071,6 +4075,773 @@ test('17.6 退出登录同步解绑应用、清理品牌/权限缓存，且未�
     false,
     'client.js 严禁混入 Node.js 专有 API',
   )
+})
+
+// -------------------------------------------------------------
+// 18. 人性化体验与信任安全全链路回归测试
+// -------------------------------------------------------------
+test('18.1 数据边界诚实度、200条批量写入、删除精确命中预览与0命中拦截', async () => {
+  const { createFileStaging } = await import('./file-reader.js')
+  const { fileURLToPath } = await import('node:url')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+
+  // 1. file-reader 1000 行上限与截断元数据诚实返回
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-lark-import-limit-'))
+  const staging = createFileStaging({ rootDir: dir })
+  try {
+    const csvRows = ['名称,金额,日期,负责人']
+    for (let i = 1; i <= 1050; i++) {
+      csvRows.push(`项目${i},${i * 10},2026-05-${String((i % 28) + 1).padStart(2, '0')},张三`)
+    }
+    const staged = await staging.saveStream({
+      body: Buffer.from(csvRows.join('\n'), 'utf8'),
+      name: 'big.csv',
+      mime: 'text/csv',
+    })
+    assert.strictEqual(staged.totalRows, 1050)
+    assert.strictEqual(staged.importRows, 1000)
+    assert.strictEqual(staged.importLimit, 1000)
+    assert.strictEqual(staged.truncatedRows, 50)
+  } finally {
+    await staging.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // 2. ops.peek 支持最高 200 条、previewDestructive 精确命中条数与 0 命中过滤、build 200 条每批
+  const cliPath = fileURLToPath(new URL('./package.json', import.meta.url))
+  const batchSizes = []
+  let deleteMode = 'two_hits'
+  const opsTrust = createOperations({
+    ctx: {
+      subprocess: {
+        spawn({ argv }) {
+          const args = argv.slice(1)
+          if (args[0] === 'base' && args[1] === '+base-create') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { base_token: 'bas_big_123', url: 'https://feishu.cn/base/bas_big_123' } }), stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'base' && args[1] === '+record-batch-create') {
+            const payload = JSON.parse(args[args.indexOf('--json') + 1])
+            batchSizes.push(payload.create_records.length)
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'base' && args[1] === '+table-list') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { tables: [{ id: 'tbl_1', name: '任务表' }] } }), stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'base' && args[1] === '+record-list') {
+            const limitIdx = args.indexOf('--limit')
+            const requestedLimit = limitIdx !== -1 ? Number(args[limitIdx + 1]) : 100
+            if (args.includes('--filter-json')) {
+              if (deleteMode === 'zero_hits') {
+                return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { record_id_list: [], fields: ['任务'], data: [], has_more: false } }), stderr: '' }), terminate() {} }
+              }
+              return {
+                done: Promise.resolve({
+                  exitCode: 0,
+                  stdout: JSON.stringify({
+                    ok: true,
+                    data: {
+                      record_id_list: ['rec_a', 'rec_b'],
+                      fields: ['任务'],
+                      data: [['旧任务甲'], ['旧任务乙']],
+                      has_more: false,
+                    },
+                  }),
+                  stderr: '',
+                }),
+                terminate() {},
+              }
+            }
+            const rows = Array.from({ length: Math.min(requestedLimit, 150) }, (_, idx) => [`行${idx + 1}`])
+            return {
+              done: Promise.resolve({
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  data: {
+                    fields: ['名称'],
+                    field_type_list: ['text'],
+                    data: rows,
+                    record_id_list: rows.map((_, i) => `r_${i}`),
+                    has_more: true,
+                  },
+                }),
+                stderr: '',
+              }),
+              terminate() {},
+            }
+          }
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }), terminate() {} }
+        },
+      },
+    },
+    config: { larkCliPath: cliPath },
+  })
+
+  const peekRes = await opsTrust.peek('bas_big_123', '任务表', 150)
+  assert.strictEqual(peekRes.ok, true)
+  assert.strictEqual(peekRes.rows.length, 150, 'peek 应放宽到最高 200 条而非静默截断到 50')
+  assert.strictEqual(peekRes.more, true)
+
+  const bigRows = Array.from({ length: 450 }, (_, i) => ({ 名称: `R${i}` }))
+  const buildRes = await opsTrust.build(
+    { baseName: '大表', tables: [{ name: '数据', fields: [{ type: 'text', name: '名称' }], records: [] }] },
+    { importRecords: bigRows, importWarnings: ['测试跳过列提示'] },
+  )
+  assert.strictEqual(buildRes.ok, true)
+  assert.deepStrictEqual(batchSizes, [200, 200, 50], '导入写入应按 200 条/批写入以大幅提速')
+  assert.ok(buildRes.warnings.includes('测试跳过列提示'))
+
+  // previewDestructive 精确命中条数 & 0 命中识别
+  const prevTwo = await opsTrust.previewDestructive('bas_big_123', [{ op: 'delete_records', table: '任务表', where: { 状态: '废弃' } }])
+  assert.strictEqual(prevTwo.zeroMatches.length, 0)
+  const riskyTwo = destructiveChanges(prevTwo.previewOps, 'zh')
+  assert.ok(riskyTwo[0].includes('2 条记录') && riskyTwo[0].includes('旧任务甲'), `确认文案应包含精确条数与样本: ${riskyTwo[0]}`)
+
+  deleteMode = 'zero_hits'
+  const prevZero = await opsTrust.previewDestructive('bas_big_123', [{ op: 'delete_records', table: '任务表', where: { 状态: '不存在' } }])
+  assert.strictEqual(prevZero.zeroMatches.length, 1)
+  assert.strictEqual(prevZero.ops.length, 0)
+
+  // 3. adjust-planner 当 live.more=true 时必须向模型披露样本边界
+  let capturedUserCtx = ''
+  const sampledPlanner = createAdjustPlanner({
+    ctx: {
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+      llm: {
+        stream({ messages }) {
+          capturedUserCtx = messages?.[0]?.content?.[0]?.text || ''
+          return (async function* () {
+            yield { type: 'text-delta', text: JSON.stringify({ type: 'answer', reply: '前 100 条中有 10 条。' }) }
+          })()
+        },
+      },
+    },
+  })
+  await sampledPlanner.plan(
+    { instruction: '统计共有多少条' },
+    { tables: [{ name: '任务', fields: [{ name: '名称', type: 'text' }], views: [] }] },
+    { ok: true, table: '任务', fields: [{ name: '名称' }], rows: [{ 名称: 'A' }], ids: ['r1'], more: true },
+  )
+  assert.ok(capturedUserCtx.includes('仅抽样前 1 条'), 'adjustPlanner 应显式告知模型当前仅是抽样切片')
+})
+
+test('18.2 表内转协同桥接、流式进度、自动分屏与前端UX契约校验', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const { apply } = await import('./index.js')
+
+  const registeredRoutes = new Map()
+  const mockCliPath = fileURLToPath(new URL('./package.json', import.meta.url))
+  const mockCtx = {
+    effect(fn) { fn() },
+    inject() {},
+    tools: { register() { return () => {} } },
+    commands: { register() { return () => {} } },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }) },
+    llm: {
+      stream({ system, messages }) {
+        const lastText = messages?.[messages.length - 1]?.content?.[0]?.text || ''
+        return (async function* () {
+          if (system.includes('飞书多维表格 AI 助手')) {
+            yield { type: 'text-delta', text: JSON.stringify({ type: 'collab', instruction: '给张三发消息提醒任务逾期' }) }
+          } else if (system.includes('Collaboration Agent')) {
+            if (lastText.includes('发消息') || messages.some((m) => m.role === 'user' && String(m.content?.[0]?.text || '').includes('发消息'))) {
+              yield { type: 'text-delta', text: '已为你准备好发送提醒的确认动作。' }
+            } else {
+              yield { type: 'text-delta', text: 'OK' }
+            }
+          }
+        })()
+      },
+    },
+    connection: {
+      fetch: {
+        register(route) {
+          registeredRoutes.set(route.path, route)
+          return () => {}
+        },
+      },
+    },
+    subprocess: {
+      spawn({ argv }) {
+        const args = argv.slice(1)
+        if (args.includes('--version')) {
+          return { done: Promise.resolve({ exitCode: 0, stdout: '1.0.100', stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'config' && args[1] === 'show') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ appId: 'cli_test', brand: 'feishu' }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'auth' && args[1] === 'status') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ identities: { user: { available: true, userName: 'Tester' } } }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'auth' && args[1] === 'scopes') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ user_scopes: ['bitable:app'] }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'skills' && args[1] === 'list') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ skills: [{ name: 'lark-im', description: 'IM' }] }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'base' && args[1] === '+table-list') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { tables: [{ id: 'tbl_x', name: '客户清单' }] } }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'base' && args[1] === '+field-list') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { fields: [{ id: 'fld_1', name: '客户', type: 'text' }] } }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'base' && args[1] === '+view-list') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { views: [{ id: 'vew_1', name: '表格', type: 'grid' }] } }), stderr: '' }), terminate() {} }
+        }
+        if (args[0] === 'base' && args[1] === '+record-list') {
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { fields: ['客户'], field_type_list: ['text'], data: [['字节跳动']], record_id_list: ['rec_1'], has_more: false } }), stderr: '' }), terminate() {} }
+        }
+        return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }), terminate() {} }
+      },
+    },
+  }
+
+  apply(mockCtx, { larkCliPath: mockCliPath })
+
+  // 1. 表模式 SSE 流式 /adjust + 自动桥接 collab
+  const adjustRoute = registeredRoutes.get('/api/dsh-lark/adjust')
+  const sseRes = await adjustRoute.fetch(new Request('http://127.0.0.1/api/dsh-lark/adjust', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: 'bas_existing_99', instruction: '给张三发消息提醒逾期', stream: true }),
+  }))
+  assert.ok((sseRes.headers.get('content-type') || '').includes('text/event-stream'), '表模式 adjust(stream=true) 应返回 SSE 流')
+  const sseText = await sseRes.text()
+  assert.ok(sseText.includes('"stage":"reading_schema"'), '表模式 SSE 应发送 reading_schema 阶段进度')
+  assert.ok(sseText.includes('"type":"collab"') && sseText.includes('确认动作'), '表内协同请求应自动桥接 dispatchCollab 并流式返回结果')
+
+  // 2. client.js 关键 UX 契约校验
+  const clientSrc = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  assert.strictEqual(clientSrc.includes('body:has(.lw)'), false, '严禁全局 body:has(.lw) 误隐藏主对话输入框')
+  assert.ok(clientSrc.includes('.lw.is-conv-view'), '宿主输入框隐藏必须严格限定在 conversation.view 实例')
+  assert.ok(clientSrc.includes("status: 'running'") && clientSrc.includes("status: 'failed'"), 'skill_guard 必须区分 running/done/failed 状态而非提前乐观标绿')
+  assert.ok(clientSrc.includes('readChatHistory') && clientSrc.includes('saveChatHistory'), '工作台应支持按表格/协同维度持久化聊天历史')
+  assert.ok(clientSrc.includes('CORE_SCOPE_KEYS') && clientSrc.includes('showExtendedScopes'), '权限弹窗应分层折叠核心能力与扩展能力')
+  assert.ok(clientSrc.includes('renamePreviewField') && clientSrc.includes('removePreviewField'), '预览表应支持直接改列名与移除列')
+  const buildBlock = clientSrc.slice(clientSrc.indexOf('const build = useCallback'), clientSrc.indexOf('const refreshLive = useCallback'))
+  assert.ok(buildBlock.includes('toggleTable(true)') && buildBlock.includes("setCompactPane('table')"), '建表完成后应自动展开分屏表格')
+})
+
+test('18.3 Markdown 渲染归一化、宿主 MarkdownText 复用与 adjust 文本清洗回归', async () => {
+  const { readFileSync } = await import('node:fs')
+  const vm = await import('node:vm')
+  const plannerMod = await import('./planner.js')
+  const adjustMod = await import('./adjust-planner.js')
+  const clientSrc = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+
+  // 1. 宿主 MarkdownText 复用与 memo 缓存契约
+  assert.ok(clientSrc.includes('NativeMarkdownText = uiPrimitives.MarkdownText'), '应优先复用宿主 ui-primitives 导出的 MarkdownText')
+  assert.ok(clientSrc.includes('useMemo(') && clientSrc.includes('h(NativeMarkdownText, { text: normalized, streaming, labels, variant })'), 'MarkdownView 应 memo 化 labels 并传递 streaming/variant')
+  assert.ok(clientSrc.includes("h(MarkdownView, { text: cleanText, variant: 'body', t })"), 'AssistantBubble 正文应走 MarkdownView')
+  assert.ok(clientSrc.includes("h(MarkdownView, { text: previewReply, variant: 'compact', t })"), 'previewReply 应走 compact MarkdownView')
+  assert.ok(clientSrc.includes("h(MarkdownView, { text: liveReply, streaming: true, variant: 'body', t })"), '流式回复应走 streaming MarkdownView')
+
+  // 2. 运行时真实执行 normalizeMarkdownSource
+  const fnStart = clientSrc.indexOf('function findUnescapedPipes(line)')
+  const fnEnd = clientSrc.indexOf('function MarkdownView(')
+  assert.ok(fnStart > 0 && fnEnd > fnStart, '应能定位 client.js Markdown 归一化函数')
+  const sandbox = {}
+  vm.runInNewContext(`${clientSrc.slice(fnStart, fnEnd)}; this.normalizeMarkdownSource = normalizeMarkdownSource;`, sandbox)
+  const norm = sandbox.normalizeMarkdownSource
+
+  const screenshotInput =
+    '删完后确实只剩 1 条：| 公司名称 | 联系人 | 联系电话 | 客户来源 | 销售阶段 | 沟通记录 | 跟进人 | |---|---|---|---|---|---|---| | 杭州澄明科技有限公司 | 周敏 | 13805712345 | 转介绍 | 需求确认 | 已确认采购预算，等待技术方案评审 | 周敏 | 如果你原本想删的其实是别的记录，跟我说一声，我马上处理。'
+  const unpacked = norm(screenshotInput)
+  assert.strictEqual(
+    unpacked,
+    [
+      '删完后确实只剩 1 条：',
+      '',
+      '| 公司名称 | 联系人 | 联系电话 | 客户来源 | 销售阶段 | 沟通记录 | 跟进人 |',
+      '|---|---|---|---|---|---|---|',
+      '| 杭州澄明科技有限公司 | 周敏 | 13805712345 | 转介绍 | 需求确认 | 已确认采购预算，等待技术方案评审 | 周敏 |',
+      '',
+      '如果你原本想删的其实是别的记录，跟我说一声，我马上处理。',
+    ].join('\n'),
+    '单行内联 Markdown 表格应拆分为带空行隔离的标准多行 GFM 表格',
+  )
+
+  const multiLinePrefix = '当前共 2 条记录：| 名称 | 状态 |\n| --- | --- |\n| A | 进行中 |'
+  assert.strictEqual(
+    norm(multiLinePrefix),
+    '当前共 2 条记录：\n\n| 名称 | 状态 |\n| --- | --- |\n| A | 进行中 |',
+    '多行表格表头行黏连前置正文时应拆出空行',
+  )
+
+  const fencedCode = '```md\n说明：| A | B | |---|---| | 1 | 2 | 尾注\n```'
+  assert.strictEqual(norm(fencedCode), fencedCode, '围栏代码块内部的单行表格示例不得被破坏')
+
+  const codePipeProse = '用 `a | b` 表示或：| 列1 | 列2 | |---|---| | 值1 | 值2 |'
+  assert.strictEqual(
+    norm(codePipeProse),
+    '用 `a | b` 表示或：\n\n| 列1 | 列2 |\n|---|---|\n| 值1 | 值2 |',
+    '前置反引号行内代码中的竖线不应干扰表格列数定位',
+  )
+
+  // 3. planner / adjust-planner 文本清洗与系统提示词契约
+  const cleaned = plannerMod.cleanReplyText('第一行\\n\\n| A | B |\\n|---|---|\\n| 1 | 2 |')
+  assert.strictEqual(cleaned, '第一行\n\n| A | B |\n|---|---|\n| 1 | 2 |', 'cleanReplyText 应把字面 \\n 转为真实换行')
+
+  const adjustSrc = readFileSync(new URL('./adjust-planner.js', import.meta.url), 'utf8')
+  assert.ok(/import\s*\{[^}]*\bcleanReplyText\b[^}]*\}\s*from\s*'\.\/planner\.js'/.test(adjustSrc), 'adjust-planner 应复用 planner.cleanReplyText')
+  assert.ok(adjustSrc.includes('严禁把多行表格压在同一行里'), 'adjust-planner 系统提示词应明确要求表格前后空行且每行独立换行')
+  const sanitized = adjustMod.sanitizeOps(
+    { type: 'answer', reply: '结果：\\n\\n| 列 | 值 |\\n|---|---|\\n| x | 1 |' },
+    '查看结果',
+  )
+  assert.ok(sanitized.reply.includes('\n\n| 列 | 值 |\n|---|---|'), 'adjust sanitizeOps 应清洗 reply 中的字面转义换行')
+})
+
+// -------------------------------------------------------------
+// 19. 全链路性能优化：单飞去重、并发扇出、缓存强失效、大文件与前端零抖动契约
+// -------------------------------------------------------------
+test('19.1 探活单飞去重、connectStatus/getScopes 共享缓存、非 ready 不脏缓存与 /models 并发缓存', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { apply } = await import('./index.js')
+  const cliPath = fileURLToPath(new URL('./package.json', import.meta.url))
+
+  const calls = []
+  let authReady = true
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms))
+  const opsPerf = createOperations({
+    ctx: {
+      subprocess: {
+        spawn({ argv }) {
+          const args = argv.slice(1)
+          calls.push(args.join(' '))
+          if (args[0] === 'config' && args[1] === 'show') {
+            return {
+              done: delay(25).then(() => ({ exitCode: 0, stdout: JSON.stringify({ appId: 'cli_perf_1', brand: 'feishu' }), stderr: '' })),
+              terminate() {},
+            }
+          }
+          if (args[0] === 'auth' && args[1] === 'status') {
+            return {
+              done: delay(25).then(() => ({
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  appId: 'cli_perf_1',
+                  brand: 'feishu',
+                  identities: {
+                    user: authReady
+                      ? { available: true, userName: 'SpeedUser', scope: 'base:app:read task:task:read' }
+                      : { available: false, status: 'missing' },
+                  },
+                }),
+                stderr: '',
+              })),
+              terminate() {},
+            }
+          }
+          if (args[0] === 'api' && args[2] === '/open-apis/bot/v3/info') {
+            return {
+              done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { bot: { app_name: '极速工作台' } } }), stderr: '' }),
+              terminate() {},
+            }
+          }
+          if (args[0] === 'auth' && args[1] === 'logout') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: '{"ok":true}', stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'config' && args[1] === 'remove') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: 'removed', stderr: '' }), terminate() {} }
+          }
+          return { done: Promise.resolve({ exitCode: 0, stdout: '{}', stderr: '' }), terminate() {} }
+        },
+      },
+    },
+    config: { larkCliPath: cliPath },
+  })
+
+  // 1. 3 次并发 connectStatus 应单飞合并，且 config show 与 auth status 并行
+  const [s1, s2, s3] = await Promise.all([
+    opsPerf.connectStatus(),
+    opsPerf.connectStatus(),
+    opsPerf.connectStatus(),
+  ])
+  assert.strictEqual(s1.stage, 'ready')
+  assert.strictEqual(s2.stage, 'ready')
+  assert.strictEqual(s3.stage, 'ready')
+  assert.strictEqual(calls.filter((c) => c === 'config show').length, 1, '并发 connectStatus 应只触发 1 次 config show')
+  assert.strictEqual(calls.filter((c) => c.startsWith('auth status')).length, 1, '并发 connectStatus 应只触发 1 次 auth status')
+
+  // 2. 紧接着调用 getScopes 应复用同一份新鲜 config + auth status 快照，0 次额外 CLI spawn
+  const beforeScopesCalls = calls.length
+  const scopes = await opsPerf.getScopes()
+  assert.strictEqual(scopes.ok, true)
+  assert.strictEqual(scopes.domains.base.ready, true)
+  assert.strictEqual(scopes.domains.task.ready, true)
+  assert.strictEqual(calls.length, beforeScopesCalls, 'connectStatus 刚完成后 getScopes 应直接命中共享快照，不再重复 spawn')
+
+  // 3. logout 后立刻失效，且非 ready 状态不得被缓存（确保登录态变化即时可见）
+  await opsPerf.logout()
+  authReady = false
+  calls.length = 0
+  const unauthed1 = await opsPerf.connectStatus()
+  assert.strictEqual(unauthed1.stage, 'no-auth')
+  authReady = true
+  const authedNow = await opsPerf.connectStatus()
+  assert.strictEqual(authedNow.stage, 'ready', '非 ready 状态不得被缓存，登录就绪后下一次探活必须立即感知')
+
+  // 4. GET /api/dsh-lark/models 并发拉取多 Provider + 30s 缓存
+  const registeredRoutes = new Map()
+  let listModelsCalls = 0
+  let curModelConc = 0
+  let maxModelConc = 0
+  apply({
+    effect(fn) { fn() },
+    inject() {},
+    tools: { register() { return () => {} } },
+    commands: { register() { return () => {} } },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'p1', model: 'm1' }) },
+    llm: {
+      listProviders: () => [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }, { id: 'p4' }],
+      async listModels(pid) {
+        listModelsCalls++
+        curModelConc++
+        if (curModelConc > maxModelConc) maxModelConc = curModelConc
+        await delay(35)
+        curModelConc--
+        return [{ id: `m_${pid}`, name: `Model ${pid}` }]
+      },
+      stream: async function* () {},
+    },
+    connection: {
+      fetch: {
+        register(route) {
+          registeredRoutes.set(route.path, route)
+          return () => {}
+        },
+      },
+    },
+    subprocess: realSubprocess,
+  }, { larkCliPath: cliPath })
+
+  const modelsRoute = registeredRoutes.get('/api/dsh-lark/models')
+  const [mr1, mr2] = await Promise.all([
+    modelsRoute.fetch(new Request('http://127.0.0.1/api/dsh-lark/models')),
+    modelsRoute.fetch(new Request('http://127.0.0.1/api/dsh-lark/models')),
+  ])
+  const mBody1 = await mr1.json()
+  const mBody2 = await mr2.json()
+  assert.strictEqual(mBody1.ok, true)
+  assert.strictEqual(mBody2.models.length, mBody1.models.length)
+  assert.strictEqual(listModelsCalls, 4, '并发 /models 请求应单飞合并，每个 Provider 仅查 1 次')
+  assert.strictEqual(maxModelConc, 4, `4 个 Provider 应全并发拉取，实测最大并发度=${maxModelConc}`)
+
+  const mr3 = await modelsRoute.fetch(new Request('http://127.0.0.1/api/dsh-lark/models'))
+  const mBody3 = await mr3.json()
+  assert.strictEqual(mBody3.ok, true)
+  assert.strictEqual(listModelsCalls, 4, '30s 缓存期内再次调用 /models 应 0 次请求外部适配器')
+})
+
+test('19.2 多表 readTableContext 并发与写失效、ensureKanban 直取 viewId、ReAct 批量只读并行与自省单飞', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { createCliIntrospector } = await import('./cli-introspect.js')
+  const cliPath = fileURLToPath(new URL('./package.json', import.meta.url))
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms))
+
+  // 1. 4 张子表的 readTableContext 共享一次 +table-list 且并发拉取 field/view/record，写操作后失效
+  const baseCalls = []
+  let curBaseConc = 0
+  let maxBaseConc = 0
+  const trackDelay = (ms, payload) => {
+    curBaseConc++
+    if (curBaseConc > maxBaseConc) maxBaseConc = curBaseConc
+    return delay(ms).then(() => {
+      curBaseConc--
+      return payload
+    })
+  }
+  const opsBase = createOperations({
+    ctx: {
+      subprocess: {
+        spawn({ argv }) {
+          const args = argv.slice(1)
+          const key = `${args[0]} ${args[1]}`
+          baseCalls.push(key)
+          if (key === 'base +table-list') {
+            return {
+              done: trackDelay(25, {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ok: true,
+                  data: {
+                    tables: [
+                      { id: 'tbl_1', name: '表1' },
+                      { id: 'tbl_2', name: '表2' },
+                      { id: 'tbl_3', name: '表3' },
+                      { id: 'tbl_4', name: '表4' },
+                    ],
+                  },
+                }),
+                stderr: '',
+              }),
+              terminate() {},
+            }
+          }
+          if (key === 'base +field-list') {
+            return {
+              done: trackDelay(25, {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, data: { fields: [{ id: 'fld_status', name: '状态', type: 'select', options: [{ name: '进行中' }] }] } }),
+                stderr: '',
+              }),
+              terminate() {},
+            }
+          }
+          if (key === 'base +view-list') {
+            return {
+              done: trackDelay(25, {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, data: { views: [{ id: 'vew_1', name: '表格', type: 'grid' }] } }),
+                stderr: '',
+              }),
+              terminate() {},
+            }
+          }
+          if (key === 'base +record-list') {
+            return {
+              done: trackDelay(25, {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, data: { fields: ['状态'], field_type_list: ['select'], data: [['进行中']], record_id_list: ['rec_1'], has_more: false } }),
+                stderr: '',
+              }),
+              terminate() {},
+            }
+          }
+          if (key === 'base +view-create') {
+            return {
+              done: delay(20).then(() => ({
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, data: { views: [{ id: 'vew_direct_99', name: '状态看板' }] } }),
+                stderr: '',
+              })),
+              terminate() {},
+            }
+          }
+          if (key === 'base +view-get-group') {
+            return {
+              done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { group: [{ field: '状态' }] } }), stderr: '' }),
+              terminate() {},
+            }
+          }
+          if (key === 'base +field-create' || key === 'base +base-get' || key === 'base +view-set-group') {
+            return {
+              done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: { base: { name: '测试表', url: 'https://feishu.cn/base/bas_perf' } } }), stderr: '' }),
+              terminate() {},
+            }
+          }
+          if (key === 'config show') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ appId: 'cli_p', brand: 'feishu' }), stderr: '' }), terminate() {} }
+          }
+          return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: '' }), terminate() {} }
+        },
+      },
+    },
+    config: { larkCliPath: cliPath },
+  })
+
+  const ctxRes = await opsBase.readTableContext('basPerf4tbl99', '', '100')
+  assert.strictEqual(ctxRes.schema.tables.length, 4)
+  assert.strictEqual(ctxRes.liveRecords.ok, true)
+  assert.strictEqual(baseCalls.filter((k) => k === 'base +table-list').length, 1, 'readTableContext 应共享单次 +table-list，不重复查询')
+  assert.ok(maxBaseConc >= 5, `4 表并行 readTableContext 应并发执行 field/view/record（预期并发度>=5），实测 ${maxBaseConc}`)
+
+  // 紧接着 readSchema 命中缓存（0 次额外 CLI）
+  const callsAfterCtx = baseCalls.length
+  const cachedSchema = await opsBase.readSchema('basPerf4tbl99')
+  assert.strictEqual(cachedSchema.tables.length, 4)
+  assert.strictEqual(baseCalls.length, callsAfterCtx, '短时内连续 readSchema 应直接命中内存缓存')
+
+  // 执行一次 adjust 写入后缓存必须立即失效
+  await opsBase.adjust('basPerf4tbl99', [{ op: 'add_field', table: '表1', field: { name: '备注', type: 'text' } }])
+  const callsAfterAdjust = baseCalls.length
+  await opsBase.readSchema('basPerf4tbl99')
+  assert.ok(baseCalls.length > callsAfterAdjust, 'adjust 写操作后 schemaCache 必须立即失效并重拉')
+
+  // 2. ensureKanban 直取 +view-create 返回的 viewId，跳过 +view-list 轮询
+  baseCalls.length = 0
+  const kanbanOk = await opsBase.ensureKanban({ token: 'basPerf4tbl99', tableName: '表1', fieldName: '状态', warnings: [] })
+  assert.strictEqual(kanbanOk, true)
+  assert.strictEqual(baseCalls.filter((k) => k === 'base +view-list').length, 0, 'view-create 已返回 viewId 时不应再冗余轮询 +view-list')
+
+  // 3. cli-introspect 并发单飞去重
+  let helpSpawns = 0
+  const intro = createCliIntrospector({
+    async invoke(argv) {
+      helpSpawns++
+      await delay(30)
+      return { exitCode: 0, stdout: 'Risk: read\nFlags:\n  --limit int   limit\n', stderr: '' }
+    },
+    async runJson() { return { ok: true, value: {} } },
+    async getCliPath() { return '/fake/lark-cli' },
+  })
+  const [h1, h2, h3, h4] = await Promise.all([
+    intro.inspectCommand(['task', '+get-my-tasks']),
+    intro.inspectCommand(['task', '+get-my-tasks']),
+    intro.inspectCommand(['task', '+get-my-tasks']),
+    intro.inspectCommand(['task', '+get-my-tasks']),
+  ])
+  assert.strictEqual(helpSpawns, 1, '并发 inspectCommand 应单飞去重，只 spawn 1 次 --help')
+  assert.strictEqual(h1.risk, 'read')
+  assert.strictEqual(h4.risk, 'read')
+
+  // 4. collab-loop 同批次 3 个只读工具调用并行执行（而非严格串行）
+  let turnNum = 0
+  let maxConcurrentRo = 0
+  let curConcurrentRo = 0
+  const opsCollabPar = createOperations({
+    ctx: {
+      agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'm' }) },
+      llm: {
+        stream() {
+          turnNum++
+          if (turnNum === 1) {
+            return (async function* () {
+              yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'p1', name: 'run_readonly', arguments: JSON.stringify({ argv: ['calendar', '+agenda'], skill: 'lark-calendar' }) } }
+              yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'p2', name: 'run_readonly', arguments: JSON.stringify({ argv: ['task', '+get-my-tasks'], skill: 'lark-task' }) } }
+              yield { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'p3', name: 'run_readonly', arguments: JSON.stringify({ argv: ['im', '+chat-search', '--query', '项目'], skill: 'lark-im' }) } }
+              yield { type: 'finish' }
+            })()
+          }
+          return (async function* () {
+            yield { type: 'text-delta', text: '已并发查完日程、待办与项目群。' }
+            yield { type: 'finish' }
+          })()
+        },
+      },
+      subprocess: {
+        spawn({ argv }) {
+          const args = argv.slice(1)
+          if (args.includes('--help')) {
+            return { done: Promise.resolve({ exitCode: 0, stdout: 'Risk: read\nFlags:\n  --query string   query\n', stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'config' && args[1] === 'show') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ appId: 'cli_par', brand: 'feishu' }), stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'auth' && args[1] === 'status') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ identities: { user: { available: true, scope: 'calendar:calendar task:task:read im:chat:read' } } }), stderr: '' }), terminate() {} }
+          }
+          if (args[0] === 'skills' && args[1] === 'list') {
+            return { done: Promise.resolve({ exitCode: 0, stdout: JSON.stringify({ skills: [{ name: 'lark-calendar', description: 'Cal' }] }), stderr: '' }), terminate() {} }
+          }
+          curConcurrentRo++
+          if (curConcurrentRo > maxConcurrentRo) maxConcurrentRo = curConcurrentRo
+          return {
+            done: delay(35).then(() => {
+              curConcurrentRo--
+              return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { cmd: args[0] } }), stderr: '' }
+            }),
+            terminate() {},
+          }
+        },
+      },
+    },
+    config: { larkCliPath: cliPath },
+  })
+  const collabRes = await opsCollabPar.dispatchCollab({ instruction: '查日程、待办和项目群' })
+  assert.strictEqual(collabRes.ok, true)
+  assert.ok(maxConcurrentRo >= 2, `同批次 3 个只读工具应并发执行，实测最大并发度=${maxConcurrentRo}`)
+})
+
+test('19.3 大表格切片解析速度与截断精确计数、以及 client.js 渲染性能契约回归', async () => {
+  const { readFileSync, mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { createFileStaging, parseDelimitedText } = await import('./file-reader.js')
+
+  // 1. 5000 行含引号/逗号/转义引号的 CSV 解析：精确计数且遵守 maxParsedRows
+  const csvLines = ['公司名称,备注,金额,日期']
+  for (let i = 1; i <= 5000; i++) {
+    csvLines.push(`"公司""${i}""","含,逗号备注 ${i}",${i * 100},2026-06-01`)
+  }
+  const csvText = csvLines.join('\n')
+  const tParse = performance.now()
+  const capped = parseDelimitedText(csvText, ',', { maxParsedRows: 1000 })
+  const parseMs = performance.now() - tParse
+  assert.strictEqual(capped.rows.length, 1000, 'maxParsedRows=1000 应只构造前 1000 个行对象')
+  assert.strictEqual(capped.totalRows, 5000, '截断解析后 totalRows 必须仍为精确 5000 行')
+  assert.strictEqual(capped.rows[0]['公司名称'], '公司"1"', 'RFC-4180 转义双引号解析必须准确')
+  assert.strictEqual(capped.rows[0]['备注'], '含,逗号备注 1', 'RFC-4180 引号内逗号解析必须准确')
+  assert.ok(parseMs < 200, `5000 行 CSV 切片解析应快速完成，实测 ${parseMs.toFixed(1)}ms`)
+
+  // saveStream 单次内存缓冲免二次读盘校验
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-lark-perf-csv-'))
+  const staging = createFileStaging({ rootDir: dir })
+  try {
+    const staged = await staging.saveStream({
+      body: Buffer.from(csvText, 'utf8'),
+      name: 'perf5000.csv',
+      mime: 'text/csv',
+    })
+    assert.strictEqual(staged.totalRows, 5000)
+    assert.strictEqual(staged.importRows, 1000)
+    assert.strictEqual(staged.truncatedRows, 4000)
+  } finally {
+    await staging.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // 2. client.js 渲染与流式性能契约检查（零 Node API、零重渲染分屏、rAF 合批、React.memo）
+  const clientSrc = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  assert.ok(clientSrc.includes('const AssistantBubble = memo('), 'AssistantBubble 应使用 React.memo 隔离流式重渲染')
+  assert.ok(clientSrc.includes('const NativeWebview = memo('), 'NativeWebview 应使用 React.memo 避免无关重渲染')
+  assert.ok(clientSrc.includes('const UnifiedComposer = memo('), 'UnifiedComposer 应使用 React.memo')
+  assert.ok(clientSrc.includes('const PreviewTable = memo('), 'PreviewTable 应使用 React.memo')
+  assert.ok(clientSrc.includes('const AccountModal = memo('), 'AccountModal 应使用 React.memo')
+  assert.ok(clientSrc.includes('scheduleStreamFlush'), 'SSE 流式输出应通过 requestAnimationFrame 帧合批提交')
+  assert.ok(clientSrc.includes('splitPaneRef.current.style.width'), '分屏拖拽应直接改 DOM 宽度，避免拖动期间全树重渲染')
+  assert.ok(clientSrc.includes('toWidthBucket'), 'useContainerSize 应按断点分桶，避免每 1px 缩放重渲染')
+  assert.ok(clientSrc.includes('isSameHealthSnapshot'), '健康检查结果未变化时应跳过 setHealth 重渲染')
+  assert.ok(clientSrc.includes('ownRoot.contains(target)'), 'conversation.view 的 MutationObserver 应忽略工作台内部流式 DOM 变更')
+  assert.strictEqual(
+    /\brequire\s*\(\s*['"](?:node:|fs|path|os|child_process|crypto|http|https)['"]|\bprocess\.env\b|\bBuffer\.from\b/.test(clientSrc),
+    false,
+    'client.js 严禁混入 Node.js 专有 API',
+  )
+})
+
+test('19.4 DSH 0.4.0-rc.2 兼容契约回归（engines.dsh、dsh.client.inject、React 19、文档与多语言对齐）', async () => {
+  const { readFileSync } = await import('node:fs')
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  const zhLocale = JSON.parse(readFileSync(new URL('./locale/zh.json', import.meta.url), 'utf8'))
+  const enLocale = JSON.parse(readFileSync(new URL('./locale/en.json', import.meta.url), 'utf8'))
+  const readmeZh = readFileSync(new URL('./README.md', import.meta.url), 'utf8')
+  const readmeEn = readFileSync(new URL('./README_EN.md', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+
+  // 1. engines.dsh 兼容范围校验（覆盖 0.2.2-rc.1 ~ 0.4.x 并排除 0.5.0+）
+  assert.strictEqual(pkg.engines?.dsh, '>=0.2.2-rc.1 <0.5.0-0')
+  assert.ok(readmeZh.includes('>= 0.2.2-rc.1 < 0.5.0-0'), 'README.md 应同步更新 DSH 版本范围')
+  assert.ok(readmeEn.includes('>= 0.2.2-rc.1 < 0.5.0-0'), 'README_EN.md 应同步更新 DSH 版本范围')
+
+  // 2. dsh.client.inject 必须声明合法的 DSH 客户端 npm 包名（而非裸 Cordis 服务名）
+  assert.ok(Array.isArray(pkg.dsh?.client?.inject) && pkg.dsh.client.inject.length > 0)
+  for (const dep of pkg.dsh.client.inject) {
+    assert.ok(
+      typeof dep === 'string' && dep.startsWith('@deepseek-ai/dsh-client-'),
+      `dsh.client.inject 项必须为客户端包名，实际为: ${dep}`,
+    )
+  }
+
+  // 3. client.js 优先按 0.2.3+/0.4 规范引入 ui-primitives/client 并保留回退，且无 React 19 移除的 API
+  assert.ok(clientSrc.includes("require('@deepseek-ai/dsh-client-ui-primitives/client')"), '应优先尝试 @deepseek-ai/dsh-client-ui-primitives/client')
+  assert.ok(clientSrc.includes("require('@deepseek-ai/dsh-client-ui-primitives')"), '应保留包根导入回退以兼容旧版 DSH')
+  assert.strictEqual(
+    /\b(?:defaultProps|propTypes|findDOMNode|unmountComponentAtNode)\b|ReactDOM\.render\b/.test(clientSrc),
+    false,
+    'client.js 不得包含 React 19 已移除的 API',
+  )
+
+  // 4. locale/zh.json 与 locale/en.json 键集合严格对齐
+  const flattenKeys = (obj, prefix = '') => Object.entries(obj).flatMap(([k, v]) => {
+    const key = prefix ? `${prefix}.${k}` : k
+    return v && typeof v === 'object' && !Array.isArray(v) ? flattenKeys(v, key) : [key]
+  }).sort()
+  assert.deepStrictEqual(flattenKeys(zhLocale), flattenKeys(enLocale), 'locale/zh.json 与 en.json 键集合必须严格一致')
 })
 
 Promise.all(pendingTests).then(() => {

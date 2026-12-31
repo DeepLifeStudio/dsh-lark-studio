@@ -56,13 +56,22 @@ function nvmBinDirs() {
   }
 }
 
+const AUGMENTED_PATH_TTL_MS = 60000
+let augmentedPathCache = { rawPath: null, at: 0, value: '' }
+
 function augmentedPath() {
+  const current = process.env.PATH ?? ''
+  const now = Date.now()
+  if (augmentedPathCache.rawPath === current && (now - augmentedPathCache.at) < AUGMENTED_PATH_TTL_MS) {
+    return augmentedPathCache.value
+  }
   const home = homedir()
   const dirs = EXTRA_BIN_DIRS.map((dir) => path.join(home, dir))
   dirs.push(...nvmBinDirs())
   dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin')
-  const current = process.env.PATH ?? ''
-  return [...current.split(path.delimiter), ...dirs].filter(Boolean).join(path.delimiter)
+  const value = [...current.split(path.delimiter), ...dirs].filter(Boolean).join(path.delimiter)
+  augmentedPathCache = { rawPath: current, at: now, value }
+  return value
 }
 
 function childEnv() {
@@ -90,6 +99,51 @@ function scan(node, predicate, depth = 0) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Race a shared in-flight promise against a caller-specific AbortSignal without poisoning other waiters. */
+function raceSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    const err = new Error('The operation was aborted')
+    err.name = 'AbortError'
+    return Promise.reject(err)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('The operation was aborted')
+      err.name = 'AbortError'
+      reject(err)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(val)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+/** Execute async work over items with bounded concurrency while preserving output order. */
+async function mapWithConcurrency(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : []
+  if (list.length === 0) return []
+  const limit = Math.max(1, Math.min(concurrency, list.length))
+  const results = new Array(list.length)
+  let cursor = 0
+  const runWorker = async () => {
+    while (cursor < list.length) {
+      const idx = cursor++
+      results[idx] = await worker(list[idx], idx)
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, runWorker))
+  return results
+}
 
 /** Locate a view's real id by name: creation is eventually consistent. */
 function findViewId(payload, name) {
@@ -195,11 +249,21 @@ export function destructiveChanges(ops, langInput = 'zh') {
         lines.push(isEn ? `Delete view "${op.view}"` : `删掉视图「${op.view}」`)
         break
       case 'delete_records':
-        lines.push(
-          op.record_ids
-            ? (isEn ? `Delete ${op.record_ids.length} record(s)` : `删掉 ${op.record_ids.length} 条记录`)
-            : (isEn ? 'Delete matching records' : '删掉符合条件的记录'),
-        )
+        if (op.record_ids) {
+          lines.push(isEn ? `Delete ${op.record_ids.length} record(s)` : `删掉 ${op.record_ids.length} 条记录`)
+        } else if (typeof op._matchedCount === 'number') {
+          const countLabel = `${op._matchedCount}${op._matchedHasMore ? '+' : ''}`
+          const sampleList = Array.isArray(op._matchedSamples) && op._matchedSamples.length > 0
+            ? (isEn ? ` (e.g. ${op._matchedSamples.join(', ')})` : `（如：${op._matchedSamples.join('、')}）`)
+            : ''
+          lines.push(
+            isEn
+              ? `Delete ${countLabel} matching record(s)${sampleList}`
+              : `删掉符合条件的 ${countLabel} 条记录${sampleList}`,
+          )
+        } else {
+          lines.push(isEn ? 'Delete matching records' : '删掉符合条件的记录')
+        }
         break
       case 'remove_options':
         lines.push(
@@ -604,6 +668,7 @@ export function createOperations({ ctx, config = {}, planner }) {
           return { ok: false, canAutoInstall: true, error: msg, message: msg, installCommand: INSTALL_COMMAND, bootstrap: getCliBootstrapState() }
         }
         resolvedCli = readyPath
+        invalidateAuthStateCaches()
         bootstrapState.status = 'ready'
         bootstrapState.error = null
         bootstrapState.finishedAt = Date.now()
@@ -728,9 +793,50 @@ export function createOperations({ ctx, config = {}, planner }) {
 
   const asArgs = () => (identity ? ['--as', identity] : [])
 
-  async function authStatus(signal) {
-    const result = await runJson(['auth', 'status'], signal)
-    if (!result.ok) return { ready: false, message: result.message }
+  const CONNECTION_CACHE_TTL_MS = 10000
+  let configCache = { at: 0, value: undefined, promise: null }
+  let authRawCache = { at: 0, value: null, promise: null }
+  let connectStatusCache = { at: 0, value: null, promise: null }
+
+  function invalidateAuthStateCaches() {
+    configCache = { at: 0, value: undefined, promise: null }
+    authRawCache = { at: 0, value: null, promise: null }
+    connectStatusCache = { at: 0, value: null, promise: null }
+  }
+
+  async function readAuthStatusRaw(signal, options = {}) {
+    const force = Boolean(options && options.force)
+    if (force) {
+      authRawCache = { at: 0, value: null, promise: null }
+    } else {
+      if (authRawCache.value && (Date.now() - authRawCache.at) < CONNECTION_CACHE_TTL_MS) {
+        return authRawCache.value
+      }
+      if (authRawCache.promise) {
+        return await raceSignal(authRawCache.promise, signal)
+      }
+    }
+    const task = (async () => {
+      const result = await runJson(['auth', 'status', '--json'], undefined)
+      const userAvail = Boolean(result.ok && result.value?.identities?.user?.available)
+      if (result.ok && userAvail) {
+        authRawCache = { at: Date.now(), value: result, promise: null }
+      } else {
+        authRawCache = { at: 0, value: null, promise: null }
+      }
+      return result
+    })()
+    authRawCache = { at: authRawCache.at, value: authRawCache.value, promise: task }
+    try {
+      return await raceSignal(task, signal)
+    } catch (err) {
+      if (authRawCache.promise === task) authRawCache = { at: 0, value: null, promise: null }
+      throw err
+    }
+  }
+
+  function parseAuthStatusFromRaw(result) {
+    if (!result || !result.ok) return { ready: false, message: result?.message }
     const value = result.value ?? {}
     const identities = value.identities ?? {}
     const user = identities.user
@@ -747,6 +853,11 @@ export function createOperations({ ctx, config = {}, planner }) {
       userNote: user ? user.message : undefined,
       botReady: Boolean(bot && bot.available),
     }
+  }
+
+  async function authStatus(signal, options = {}) {
+    const result = await readAuthStatusRaw(signal, options)
+    return parseAuthStatusFromRaw(result)
   }
 
   async function status(signal) {
@@ -770,23 +881,31 @@ export function createOperations({ ctx, config = {}, planner }) {
    */
   async function ensureKanban({ token, tableName, fieldName, signal, warnings = [] }) {
     const viewName = `${fieldName}看板`
-    const view = await runJson(
-      [
-        'base', '+view-create',
-        '--base-token', token,
-        '--table-id', tableName,
-        '--json', JSON.stringify({ name: viewName, type: 'kanban' }),
-        ...asArgs(),
-      ],
-      signal,
-    )
+    const [view, fieldList] = await Promise.all([
+      runJson(
+        [
+          'base', '+view-create',
+          '--base-token', token,
+          '--table-id', tableName,
+          '--json', JSON.stringify({ name: viewName, type: 'kanban' }),
+          ...asArgs(),
+        ],
+        signal,
+      ),
+      runJson(
+        ['base', '+field-list', '--base-token', token, '--table-id', tableName, ...asArgs()],
+        signal,
+      ),
+    ])
     const nameTaken = !view.ok && /already used this name/i.test(view.message ?? '')
     if (!view.ok && !nameTaken) {
       warnings.push(`表「${tableName}」的看板视图创建失败：${view.message}`)
       return false
     }
 
-    let viewId
+    let viewId = view.ok
+      ? (view.value?.data?.views?.[0]?.id || findViewId(view.value, viewName))
+      : undefined
     for (let attempt = 0; attempt < 4 && !viewId; attempt += 1) {
       const list = await runJson(
         ['base', '+view-list', '--base-token', token, '--table-id', tableName, ...asArgs()],
@@ -800,10 +919,6 @@ export function createOperations({ ctx, config = {}, planner }) {
       return false
     }
 
-    const fieldList = await runJson(
-      ['base', '+field-list', '--base-token', token, '--table-id', tableName, ...asArgs()],
-      signal,
-    )
     const fieldId = fieldList.ok ? findFieldId(fieldList.value, fieldName) : undefined
     const grouped = await runJson(
       [
@@ -870,72 +985,90 @@ export function createOperations({ ctx, config = {}, planner }) {
 
     const createdTables = [{ name: first.name, fields: first.fields.length, records: 0, kanban: false }]
 
-    for (const table of tables.slice(1)) {
-      const result = await runJson(
-        [
-          'base', '+table-create',
-          '--base-token', token,
-          '--name', table.name,
-          '--fields', JSON.stringify(table.fields),
-          ...asArgs(),
-        ],
-        signal,
-      )
-      if (!result.ok) {
-        warnings.push(`表「${table.name}」创建失败：${result.message}`)
-        continue
+    if (tables.length > 1) {
+      const secondaryOutcomes = await mapWithConcurrency(tables.slice(1), 4, async (table) => {
+        const result = await runJson(
+          [
+            'base', '+table-create',
+            '--base-token', token,
+            '--name', table.name,
+            '--fields', JSON.stringify(table.fields),
+            ...asArgs(),
+          ],
+          signal,
+        )
+        return { table, result }
+      })
+      for (const { table, result } of secondaryOutcomes) {
+        if (!result.ok) {
+          warnings.push(`表「${table.name}」创建失败：${result.message}`)
+          continue
+        }
+        createdTables.push({ name: table.name, fields: table.fields.length, records: 0, kanban: false })
       }
-      createdTables.push({ name: table.name, fields: table.fields.length, records: 0, kanban: false })
     }
 
-    for (const table of tables) {
-      const entry = createdTables.find((row) => row.name === table.name)
-      if (!entry) continue
+    const createdByName = new Map(createdTables.map((row) => [row.name, row]))
+    const detailPromise = !url
+      ? runJson(['base', '+base-get', '--base-token', token, ...asArgs()], signal).catch(() => ({ ok: false }))
+      : Promise.resolve(null)
+    const brandPromise = resolveEffectiveBrand(signal)
 
-      if (withKanban && table.kanbanField) {
-        entry.kanban = await ensureKanban({
-          token,
-          tableName: table.name,
-          fieldName: table.kanbanField,
-          signal,
-          warnings,
-        })
-      }
+    await mapWithConcurrency(tables, 4, async (table) => {
+      const entry = createdByName.get(table.name)
+      if (!entry) return
+
+      const kanbanTask = (withKanban && table.kanbanField)
+        ? ensureKanban({
+            token,
+            tableName: table.name,
+            fieldName: table.kanbanField,
+            signal,
+            warnings,
+          }).then((ok) => { entry.kanban = ok })
+        : Promise.resolve()
 
       const rowsToSeed = table === first && Array.isArray(options.importRecords) && options.importRecords.length > 0
         ? options.importRecords
         : (withSamples && Array.isArray(table.records) ? table.records : [])
-      if (rowsToSeed.length > 0) {
-        let written = 0
-        for (let offset = 0; offset < rowsToSeed.length; offset += 50) {
-          const batch = rowsToSeed.slice(offset, offset + 50)
-          const seeded = await runJson(
-            [
-              'base', '+record-batch-create',
-              '--base-token', token,
-              '--table-id', table.name,
-              '--json', JSON.stringify({ create_records: batch }),
-              ...asArgs(),
-            ],
-            signal,
-          )
-          if (seeded.ok) written += batch.length
-          else {
-            warnings.push(`表「${table.name}」的${offset > 0 ? '部分' : ''}数据写入失败：${seeded.message}`)
-            break
-          }
-        }
-        entry.records = written
-      }
+      const seedTask = rowsToSeed.length > 0
+        ? (async () => {
+            let written = 0
+            for (let offset = 0; offset < rowsToSeed.length; offset += 200) {
+              const batch = rowsToSeed.slice(offset, offset + 200)
+              const seeded = await runJson(
+                [
+                  'base', '+record-batch-create',
+                  '--base-token', token,
+                  '--table-id', table.name,
+                  '--json', JSON.stringify({ create_records: batch }),
+                  ...asArgs(),
+                ],
+                signal,
+              )
+              if (seeded.ok) written += batch.length
+              else {
+                warnings.push(`表「${table.name}」的${offset > 0 ? '部分' : ''}数据写入失败：${seeded.message}`)
+                break
+              }
+            }
+            entry.records = written
+          })()
+        : Promise.resolve()
+
+      await Promise.all([kanbanTask, seedTask])
+    })
+
+    if (Array.isArray(options.importWarnings) && options.importWarnings.length > 0) {
+      warnings.push(...options.importWarnings)
     }
 
-    if (!url) {
-      const detail = await runJson(['base', '+base-get', '--base-token', token, ...asArgs()], signal)
-      if (detail.ok) url = extractBase(detail.value).url
+    const [detail, brand] = await Promise.all([detailPromise, brandPromise])
+    if (!url && detail && detail.ok) {
+      url = extractBase(detail.value).url
     }
-
-    const brand = await resolveEffectiveBrand(signal)
     url = adaptUrlTextForBrand(url, brand)
+    invalidateSchemaCache(token)
 
     return {
       ok: true,
@@ -967,9 +1100,35 @@ export function createOperations({ ctx, config = {}, planner }) {
     }
   }
 
-  async function readConfig(signal) {
-    const { stdout } = await invoke(['config', 'show'], signal)
-    return firstJsonObject(stdout)
+  async function readConfig(signal, options = {}) {
+    const force = Boolean(options && options.force)
+    if (force) {
+      configCache = { at: 0, value: undefined, promise: null }
+    } else {
+      if (configCache.value && configCache.value.appId && (Date.now() - configCache.at) < CONNECTION_CACHE_TTL_MS) {
+        return configCache.value
+      }
+      if (configCache.promise) {
+        return await raceSignal(configCache.promise, signal)
+      }
+    }
+    const task = (async () => {
+      const { stdout } = await invoke(['config', 'show'], undefined)
+      const parsed = firstJsonObject(stdout)
+      if (parsed && parsed.appId) {
+        configCache = { at: Date.now(), value: parsed, promise: null }
+      } else {
+        configCache = { at: 0, value: undefined, promise: null }
+      }
+      return parsed
+    })()
+    configCache = { at: configCache.at, value: configCache.value, promise: task }
+    try {
+      return await raceSignal(task, signal)
+    } catch (err) {
+      if (configCache.promise === task) configCache = { at: 0, value: undefined, promise: null }
+      throw err
+    }
   }
 
   let appNameCache = { appId: '', name: '', at: 0, promise: null }
@@ -1021,47 +1180,82 @@ export function createOperations({ ctx, config = {}, planner }) {
   }
 
   /** Where does this installation stand? Drives the panel's whole first screen. */
-  async function connectStatus(signal) {
-    let cliPath
-    try {
-      cliPath = await resolveCli(signal)
-    } catch (error) {
-      const { installerPath } = findBundledPackageInfo()
-      return {
-        stage: 'no-cli',
-        cli: {
-          available: false,
-          canAutoInstall: Boolean(installerPath),
-          bootstrap: getCliBootstrapState(),
-          message: error instanceof Error ? error.message : String(error),
-        },
-        installCommand: INSTALL_COMMAND,
+  async function connectStatus(signal, options = {}) {
+    const force = Boolean(options && options.force)
+    if (force) {
+      invalidateAuthStateCaches()
+    } else {
+      if (connectStatusCache.value && (Date.now() - connectStatusCache.at) < CONNECTION_CACHE_TTL_MS) {
+        return connectStatusCache.value
+      }
+      if (connectStatusCache.promise) {
+        return await raceSignal(connectStatusCache.promise, signal)
       }
     }
 
-    const config = await readConfig(signal)
-    if (!config || !config.appId) {
-      return {
-        stage: 'no-app',
+    const task = (async () => {
+      let cliPath
+      try {
+        cliPath = await resolveCli(undefined)
+      } catch (error) {
+        const { installerPath } = findBundledPackageInfo()
+        return {
+          stage: 'no-cli',
+          cli: {
+            available: false,
+            canAutoInstall: Boolean(installerPath),
+            bootstrap: getCliBootstrapState(),
+            message: error instanceof Error ? error.message : String(error),
+          },
+          installCommand: INSTALL_COMMAND,
+        }
+      }
+
+      const [config, authRaw] = await Promise.all([
+        readConfig(undefined, { force }).catch(() => undefined),
+        readAuthStatusRaw(undefined, { force }).catch(() => ({ ok: false })),
+      ])
+      if (!config || !config.appId) {
+        return {
+          stage: 'no-app',
+          cli: { available: true, path: cliPath },
+          installCommand: INSTALL_COMMAND,
+        }
+      }
+
+      const auth = parseAuthStatusFromRaw(authRaw)
+      const appName = await resolveAppName(config.appId, undefined, config.appName || config.app_name)
+      const effectiveBrand = configuredBrand || normalizeBrand(auth.brand) || normalizeBrand(config.brand) || 'feishu'
+      if (normalizeBrand(auth.brand) || normalizeBrand(config.brand)) {
+        detectedBrandCache = normalizeBrand(auth.brand) || normalizeBrand(config.brand)
+      }
+      const base = {
         cli: { available: true, path: cliPath },
+        app: { appId: config.appId, ...(appName ? { appName } : {}), brand: effectiveBrand },
         installCommand: INSTALL_COMMAND,
       }
-    }
+      const result = (auth.ready && auth.userReady)
+        ? { stage: 'ready', ...base, auth }
+        : { stage: 'no-auth', ...base, auth }
+      if (result.stage === 'ready') {
+        connectStatusCache = { at: Date.now(), value: result, promise: null }
+      } else {
+        connectStatusCache = { at: 0, value: null, promise: null }
+      }
+      return result
+    })()
 
-    const [auth, appName] = await Promise.all([
-      authStatus(signal),
-      resolveAppName(config.appId, signal, config.appName || config.app_name),
-    ])
-    const effectiveBrand = configuredBrand || normalizeBrand(auth.brand) || normalizeBrand(config.brand) || 'feishu'
-    if (normalizeBrand(auth.brand) || normalizeBrand(config.brand)) {
-      detectedBrandCache = normalizeBrand(auth.brand) || normalizeBrand(config.brand)
+    connectStatusCache = { at: connectStatusCache.at, value: connectStatusCache.value, promise: task }
+    try {
+      return await raceSignal(task, signal)
+    } catch (err) {
+      if (connectStatusCache.promise === task) connectStatusCache = { at: 0, value: null, promise: null }
+      throw err
+    } finally {
+      if (connectStatusCache.promise === task) {
+        connectStatusCache = { ...connectStatusCache, promise: null }
+      }
     }
-    const base = {
-      cli: { available: true, path: cliPath },
-      app: { appId: config.appId, ...(appName ? { appName } : {}), brand: effectiveBrand },
-      installCommand: INSTALL_COMMAND,
-    }
-    return (auth.ready && auth.userReady) ? { stage: 'ready', ...base, auth } : { stage: 'no-auth', ...base, auth }
   }
 
   /** Step 1 for a brand-new user: create the Feishu/Lark app in a browser flow. */
@@ -1168,7 +1362,9 @@ export function createOperations({ ctx, config = {}, planner }) {
         message: detail || `配置没有保存成功（退出码 ${outcome.exitCode}）。`,
       }
     }
-    const config = await readConfig(signal)
+    invalidateAuthStateCaches()
+    invalidateScopesCache()
+    const config = await readConfig(signal, { force: true })
     if (!config || !config.appId) {
       return { ok: false, message: '保存之后没读到应用信息，再试一次。' }
     }
@@ -1176,7 +1372,7 @@ export function createOperations({ ctx, config = {}, planner }) {
   }
 
   async function pollAppInit() {
-    const config = await readConfig(undefined).catch(() => null)
+    const config = await readConfig(undefined, { force: true }).catch(() => null)
     const configured = Boolean(config && config.appId)
     if (!appInit) {
       return { ok: true, done: configured, configured, url: undefined }
@@ -1270,7 +1466,8 @@ export function createOperations({ ctx, config = {}, planner }) {
           record.ok = false
           return
         }
-        const auth = await authStatus(undefined).catch(() => undefined)
+        invalidateAuthStateCaches()
+        const auth = await authStatus(undefined, { force: true }).catch(() => undefined)
         if (record.cancelled || controller.signal.aborted) {
           record.ok = false
           return
@@ -1324,8 +1521,9 @@ export function createOperations({ ctx, config = {}, planner }) {
     if (!activeRecord.ok) {
       return { ok: false, message: activeRecord.message ?? '授权没有完成。', hint: '先在浏览器里点「同意」，再回来。' }
     }
+    invalidateAuthStateCaches()
     invalidateScopesCache()
-    return { ok: true, auth: await authStatus(signal) }
+    return { ok: true, auth: await authStatus(signal, { force: true }) }
   }
 
   function cancelConnect() {
@@ -1349,7 +1547,9 @@ export function createOperations({ ctx, config = {}, planner }) {
 
   function clearConnectionCaches() {
     cancelConnect()
+    invalidateAuthStateCaches()
     invalidateScopesCache()
+    invalidateSchemaCache()
     detectedBrandCache = ''
     appNameCache = { appId: '', name: '', at: 0, promise: null }
   }
@@ -1642,19 +1842,20 @@ export function createOperations({ ctx, config = {}, planner }) {
     const force = Boolean(options && options.force)
     if (force) {
       invalidateScopesCache()
+      invalidateAuthStateCaches()
     } else {
       if (scopesCache.data && (Date.now() - scopesCache.at) < SCOPES_CACHE_TTL_MS) {
         return scopesCache.data
       }
       if (scopesCache.promise) {
-        return await scopesCache.promise
+        return await raceSignal(scopesCache.promise, signal)
       }
     }
 
     const fetchTask = (async () => {
       const [statusRes, conf] = await Promise.all([
-        runJson(['auth', 'status', '--json'], signal).catch(() => ({ ok: false })),
-        readConfig(signal).catch(() => ({})),
+        readAuthStatusRaw(undefined, { force }).catch(() => ({ ok: false })),
+        readConfig(undefined, { force }).catch(() => ({})),
       ])
       const statusVal = statusRes.ok && statusRes.value && typeof statusRes.value === 'object' ? statusRes.value : null
       const userIdentity = statusVal?.identities?.user
@@ -1933,10 +2134,10 @@ export function createOperations({ ctx, config = {}, planner }) {
     runJson,
     getCliPath: (signal) => resolveCli(signal).catch(() => null),
   })
-  let skillsCatalogCache = { cliPath: null, items: null }
+  let skillsCatalogCache = { cliPath: null, items: null, promise: null }
 
   function invalidateOfficialSkillsCache() {
-    skillsCatalogCache = { cliPath: null, items: null }
+    skillsCatalogCache = { cliPath: null, items: null, promise: null }
     introspect.clearCaches()
   }
 
@@ -1951,18 +2152,40 @@ export function createOperations({ ctx, config = {}, planner }) {
     if (skillsCatalogCache.cliPath === cliPath && Array.isArray(skillsCatalogCache.items)) {
       return skillsCatalogCache.items
     }
-    const res = await runJson(['skills', 'list'], signal).catch(() => null)
-    const rawList = res?.ok ? (res.value?.skills || res.value?.data?.skills || res.value?.items) : null
-    if (!Array.isArray(rawList)) return []
-    const normalized = rawList
-      .filter((s) => s && typeof s.name === 'string' && /^[a-z0-9-]+$/.test(s.name))
-      .map((s) => ({
-        name: s.name,
-        description: String(s.description || '').replace(/\s+/g, ' ').trim(),
-        cliHelp: String(s.metadata?.cliHelp || '').trim(),
-      }))
-    skillsCatalogCache = { cliPath, items: normalized }
-    return normalized
+    if (skillsCatalogCache.cliPath === cliPath && skillsCatalogCache.promise) {
+      return await raceSignal(skillsCatalogCache.promise, signal)
+    }
+    const task = (async () => {
+      const res = await runJson(['skills', 'list'], undefined).catch(() => null)
+      const rawList = res?.ok ? (res.value?.skills || res.value?.data?.skills || res.value?.items) : null
+      if (!Array.isArray(rawList)) return []
+      const normalized = rawList
+        .filter((s) => s && typeof s.name === 'string' && /^[a-z0-9-]+$/.test(s.name))
+        .map((s) => ({
+          name: s.name,
+          description: String(s.description || '').replace(/\s+/g, ' ').trim(),
+          cliHelp: String(s.metadata?.cliHelp || '').trim(),
+        }))
+      skillsCatalogCache = { cliPath, items: normalized, promise: null }
+      return normalized
+    })()
+    skillsCatalogCache = { cliPath, items: null, promise: task }
+    try {
+      return await raceSignal(task, signal)
+    } catch (err) {
+      if (skillsCatalogCache.promise === task) {
+        skillsCatalogCache = { cliPath: null, items: null, promise: null }
+      }
+      throw err
+    } finally {
+      if (skillsCatalogCache.promise === task) {
+        skillsCatalogCache = { ...skillsCatalogCache, promise: null }
+      }
+    }
+  }
+
+  function warmupCatalog() {
+    readOfficialSkillsCatalog(undefined).catch(() => {})
   }
 
   async function readOfficialSkillGuide(skillName, signal) {
@@ -2231,7 +2454,7 @@ export function createOperations({ ctx, config = {}, planner }) {
    */
   async function peek(token, table, limit, signal) {
     if (!token) return { ok: false, message: '缺少表格标识，回飞书里打开看看。' }
-    const size = Math.min(Math.max(Number(limit) || 6, 1), 50)
+    const size = Math.min(Math.max(Number(limit) || 6, 1), 200)
 
     // `record-list` needs a table. Entries saved before the panel kept one
     // would otherwise fail on a raw "required flag(s)" error, so resolve the
@@ -2566,22 +2789,35 @@ export function createOperations({ ctx, config = {}, planner }) {
     }).join('\n')
   }
 
-  /** How many tables/fields/views exist — the context an adjustment needs. */
-  async function readSchema(token, signal) {
-    if (!token) throw new Error('缺少表格标识。')
-    const listed = await runJson(['base', '+table-list', '--base-token', token, ...asArgs()], signal)
-    if (!listed.ok) throw new Error(listed.message)
+  const SCHEMA_CACHE_TTL_MS = 20000
+  const MAX_SCHEMA_CACHE_ENTRIES = 32
+  const schemaCache = new Map()
 
-    const tables = (listed.value?.data?.tables ?? []).slice(0, 8).map((table) => ({
+  function invalidateSchemaCache(token) {
+    if (token) {
+      schemaCache.delete(String(token))
+    } else {
+      schemaCache.clear()
+    }
+  }
+
+  async function hydrateTablesSchema(token, rawTables, signal) {
+    const tables = (Array.isArray(rawTables) ? rawTables : []).slice(0, 8).map((table) => ({
       id: table.id,
       name: table.name,
     }))
 
-    for (const table of tables) {
-      const fields = await runJson(
-        ['base', '+field-list', '--base-token', token, '--table-id', table.id, ...asArgs()],
-        signal,
-      )
+    await mapWithConcurrency(tables, 3, async (table) => {
+      const [fields, views] = await Promise.all([
+        runJson(
+          ['base', '+field-list', '--base-token', token, '--table-id', table.id, ...asArgs()],
+          signal,
+        ),
+        runJson(
+          ['base', '+view-list', '--base-token', token, '--table-id', table.id, ...asArgs()],
+          signal,
+        ),
+      ])
       table.fields = fields.ok
         ? (fields.value?.data?.fields ?? []).map((field) => ({
             id: field.id,
@@ -2590,15 +2826,110 @@ export function createOperations({ ctx, config = {}, planner }) {
             ...(Array.isArray(field.options) ? { options: field.options.map((option) => option.name) } : {}),
           }))
         : []
-      const views = await runJson(
-        ['base', '+view-list', '--base-token', token, '--table-id', table.id, ...asArgs()],
-        signal,
-      )
       table.views = views.ok
         ? (views.value?.data?.views ?? []).map((view) => ({ id: view.id, name: view.name, type: view.type }))
         : []
-    }
+    })
     return { tables }
+  }
+
+  function storeSchemaCache(token, schema) {
+    const key = String(token)
+    if (schemaCache.size >= MAX_SCHEMA_CACHE_ENTRIES && !schemaCache.has(key)) {
+      const oldestKey = schemaCache.keys().next().value
+      if (oldestKey !== undefined) schemaCache.delete(oldestKey)
+    }
+    schemaCache.set(key, { at: Date.now(), value: schema, promise: null })
+  }
+
+  /** How many tables/fields/views exist — the context an adjustment needs. */
+  async function readSchema(token, signal, options = {}) {
+    if (!token) throw new Error('缺少表格标识。')
+    const key = String(token)
+    const force = Boolean(options && options.force)
+    if (force) {
+      schemaCache.delete(key)
+    } else {
+      const cached = schemaCache.get(key)
+      if (cached) {
+        if (cached.value && (Date.now() - cached.at) < SCHEMA_CACHE_TTL_MS) {
+          return cached.value
+        }
+        if (cached.promise) {
+          return await raceSignal(cached.promise, signal)
+        }
+      }
+    }
+
+    const task = (async () => {
+      const listed = await runJson(['base', '+table-list', '--base-token', key, ...asArgs()], undefined)
+      if (!listed.ok) throw new Error(listed.message)
+      const schema = await hydrateTablesSchema(key, listed.value?.data?.tables ?? [], undefined)
+      storeSchemaCache(key, schema)
+      return schema
+    })()
+
+    schemaCache.set(key, { at: 0, value: null, promise: task })
+    try {
+      return await raceSignal(task, signal)
+    } catch (err) {
+      if (schemaCache.get(key)?.promise === task) schemaCache.delete(key)
+      throw err
+    }
+  }
+
+  /**
+   * Fetch Base schema and live records together while eliminating duplicate `+table-list`
+   * roundtrips and serial waterfalls.
+   */
+  async function readTableContext(token, table, limit = '100', signal) {
+    if (!token) throw new Error('缺少表格标识。')
+    const key = String(token)
+    const preferredTable = table ? String(table) : ''
+
+    if (preferredTable) {
+      const [schema, initialLive] = await Promise.all([
+        readSchema(key, signal),
+        peek(key, preferredTable, limit, signal),
+      ])
+      if (initialLive.ok) return { schema, liveRecords: initialLive }
+      const fallbackTable = schema.tables[0]?.id || schema.tables[0]?.name || ''
+      const fallbackLive = fallbackTable && fallbackTable !== preferredTable
+        ? await peek(key, fallbackTable, limit, signal)
+        : await peek(key, '', limit, signal)
+      return { schema, liveRecords: fallbackLive }
+    }
+
+    const cached = schemaCache.get(key)
+    if (cached && cached.value && (Date.now() - cached.at) < SCHEMA_CACHE_TTL_MS) {
+      const firstTable = cached.value.tables[0]?.id || cached.value.tables[0]?.name || ''
+      const liveRecords = await peek(key, firstTable, limit, signal)
+      return { schema: cached.value, liveRecords }
+    }
+
+    const listed = await runJson(['base', '+table-list', '--base-token', key, ...asArgs()], signal)
+    if (!listed.ok) throw new Error(listed.message)
+    const rawTables = listed.value?.data?.tables ?? []
+    const firstTable = rawTables[0]?.id || rawTables[0]?.name || extractTableId(listed.value) || ''
+
+    const schemaTask = hydrateTablesSchema(key, rawTables, undefined).then((schema) => {
+      storeSchemaCache(key, schema)
+      return schema
+    })
+    schemaCache.set(key, { at: 0, value: null, promise: schemaTask })
+
+    try {
+      const [schema, liveRecords] = await Promise.all([
+        raceSignal(schemaTask, signal),
+        firstTable
+          ? peek(key, firstTable, limit, signal)
+          : Promise.resolve({ ok: false, message: '这张表还没定位到，回飞书里打开看看。' }),
+      ])
+      return { schema, liveRecords }
+    } catch (err) {
+      if (schemaCache.get(key)?.promise === schemaTask) schemaCache.delete(key)
+      throw err
+    }
   }
 
   /** A link, a token, or a title a person would actually type. */
@@ -2662,7 +2993,23 @@ export function createOperations({ ctx, config = {}, planner }) {
    * "把张三那条改成已完成" — resolve records by field/value instead of asking a
    * non-technical user for record ids.
    */
-  async function findRecordIds(token, table, where, signal) {
+  function extractRowLabel(row) {
+    if (Array.isArray(row)) {
+      const first = row.find((cell) => cell != null && String(cell).trim() !== '')
+      return first != null ? String(first).trim().slice(0, 24) : ''
+    }
+    if (row && typeof row === 'object') {
+      const bag = row.fields && typeof row.fields === 'object' ? row.fields : row
+      for (const val of Object.values(bag)) {
+        if (val != null && typeof val !== 'object' && String(val).trim() !== '') {
+          return String(val).trim().slice(0, 24)
+        }
+      }
+    }
+    return ''
+  }
+
+  async function findMatchedRecords(token, table, where, signal) {
     const rawConditions = Array.isArray(where) ? where : []
     const conditions = rawConditions.map((entry) => {
       let op = entry.op
@@ -2688,9 +3035,12 @@ export function createOperations({ ctx, config = {}, planner }) {
         ],
         signal,
       )
-      const ids = result.value?.data?.record_id_list
+      const data = result.value?.data || {}
+      const ids = data.record_id_list
       if (result.ok && Array.isArray(ids) && ids.length > 0) {
-        return ids
+        const rows = Array.isArray(data.data) ? data.data : []
+        const samples = rows.slice(0, 3).map(extractRowLabel).filter(Boolean)
+        return { ids, samples, hasMore: data.has_more === true }
       }
     } catch {
       // CLI filter failed or threw, fall back to in-memory matching below
@@ -2701,6 +3051,7 @@ export function createOperations({ ctx, config = {}, planner }) {
       const peeked = await peek(token, table, 200, signal)
       if (peeked.ok && Array.isArray(peeked.rows) && Array.isArray(peeked.ids)) {
         const matched = []
+        const samples = []
         peeked.rows.forEach((row, idx) => {
           const recId = peeked.ids[idx]
           if (!recId) return
@@ -2721,15 +3072,80 @@ export function createOperations({ ctx, config = {}, planner }) {
             if (op === '!=') return actualStr !== valStr
             return actualStr == valStr
           })
-          if (allMatch) matched.push(recId)
+          if (allMatch) {
+            matched.push(recId)
+            if (samples.length < 3) {
+              const lbl = extractRowLabel(row)
+              if (lbl) samples.push(lbl)
+            }
+          }
         })
-        if (matched.length > 0) return matched
+        if (matched.length > 0) return { ids: matched, samples, hasMore: false }
       }
     } catch {
       // fallback matching failed
     }
 
-    return []
+    return { ids: [], samples: [], hasMore: false }
+  }
+
+  async function findRecordIds(token, table, where, signal) {
+    const matched = await findMatchedRecords(token, table, where, signal)
+    return matched.ids
+  }
+
+  async function previewDestructive(token, rawOps, options = {}, signal) {
+    const list = Array.isArray(rawOps) ? rawOps : []
+    const hasCondDelete = list.some((op) => op && op.op === 'delete_records' && !op.record_ids && op.where)
+    if (!hasCondDelete || !token) {
+      return { ops: list, previewOps: list, zeroMatches: [] }
+    }
+    let defaultTable = cleanText(options.table, 40) || ''
+    if (!defaultTable) {
+      const listed = await runJson(['base', '+table-list', '--base-token', token, ...asArgs()], signal).catch(() => ({ ok: false }))
+      const tables = listed.ok ? (listed.value?.data?.tables ?? []) : []
+      defaultTable = tables.length === 1 ? tables[0].name : (tables[0]?.name || '')
+    }
+    const evaluated = await mapWithConcurrency(list, 4, async (op) => {
+      if (op && op.op === 'delete_records' && !op.record_ids && op.where) {
+        const targetTable = cleanText(op.table, 40) || defaultTable
+        const whereList = normalizeWhere(op.where, 'delete_records')
+        if (targetTable && whereList) {
+          const matched = await findMatchedRecords(token, targetTable, whereList, signal).catch(() => null)
+          if (matched && matched.ids.length === 0) {
+            return { kind: 'zero', op }
+          }
+          if (matched && matched.ids.length > 0) {
+            return {
+              kind: 'matched',
+              op,
+              previewOp: {
+                ...op,
+                _matchedCount: matched.ids.length,
+                _matchedHasMore: matched.hasMore,
+                _matchedSamples: matched.samples,
+              },
+            }
+          }
+        }
+      }
+      return { kind: 'pass', op }
+    })
+    const cleanOps = []
+    const previewOps = []
+    const zeroMatches = []
+    for (const item of evaluated) {
+      if (item.kind === 'zero') {
+        zeroMatches.push(item.op)
+      } else if (item.kind === 'matched') {
+        cleanOps.push(item.op)
+        previewOps.push(item.previewOp)
+      } else {
+        cleanOps.push(item.op)
+        previewOps.push(item.op)
+      }
+    }
+    return { ops: cleanOps, previewOps, zeroMatches }
   }
 
   function fail(message, text) {
@@ -2809,7 +3225,7 @@ export function createOperations({ ctx, config = {}, planner }) {
       }
 
       case 'add_view': {
-        const created = await runJson(
+        const createPromise = runJson(
           [
             'base', '+view-create',
             '--base-token', token,
@@ -2819,6 +3235,10 @@ export function createOperations({ ctx, config = {}, planner }) {
           ],
           signal,
         )
+        const fieldsPromise = op.group_by
+          ? runJson(['base', '+field-list', '--base-token', token, '--table-id', table, ...asArgs()], signal)
+          : Promise.resolve(null)
+        const [created, fields] = await Promise.all([createPromise, fieldsPromise])
         if (!created.ok) return fail(created.message)
         if (!op.group_by) return { ok: true, text: `加了${viewTypeName(op.type)}「${op.name}」` }
 
@@ -2838,11 +3258,7 @@ export function createOperations({ ctx, config = {}, planner }) {
           )
         }
 
-        const fields = await runJson(
-          ['base', '+field-list', '--base-token', token, '--table-id', table, ...asArgs()],
-          signal,
-        )
-        const fieldId = fields.ok ? findFieldId(fields.value, op.group_by) : undefined
+        const fieldId = fields && fields.ok ? findFieldId(fields.value, op.group_by) : undefined
         const grouped = await runJson(
           [
             'base', '+view-set-group',
@@ -3199,12 +3615,14 @@ export function createOperations({ ctx, config = {}, planner }) {
       }
 
       case 'set_view_visible_fields': {
-        const viewsRes = await runJson(['base', '+view-list', '--base-token', token, '--table-id', table, ...asArgs()], signal)
+        const [viewsRes, fieldsRes] = await Promise.all([
+          runJson(['base', '+view-list', '--base-token', token, '--table-id', table, ...asArgs()], signal),
+          runJson(['base', '+field-list', '--base-token', token, '--table-id', table, ...asArgs()], signal),
+        ])
         const viewId = viewsRes.ok ? findViewId(viewsRes.value, op.view) : undefined
         if (!viewId) return fail(`未找到视图「${op.view}」`)
 
-        const fieldsRes = await runJson(['base', '+field-list', '--base-token', token, '--table-id', table, ...asArgs()], signal)
-        const fieldIds = op.visible_fields.map((fName) => findFieldId(fieldsRes.value, fName) || fName)
+        const fieldIds = op.visible_fields.map((fName) => (fieldsRes.ok ? findFieldId(fieldsRes.value, fName) : undefined) || fName)
 
         const result = await runJson(
           [
@@ -3297,18 +3715,28 @@ export function createOperations({ ctx, config = {}, planner }) {
       }
     }
 
+    invalidateSchemaCache(base.token)
+
     let baseName
     let url = base.url
-    try {
-      const detail = await runJson(['base', '+base-get', '--base-token', base.token, ...asArgs()], signal)
-      if (detail.ok) {
-        baseName = detail.value?.data?.base?.name
-        url = url || detail.value?.data?.base?.url
-      }
-    } catch {
-      // the summary still works without the Base name
+    const livePeekSpec = options && options.withLivePeek && typeof options.withLivePeek === 'object'
+      ? options.withLivePeek
+      : null
+    const detailTask = runJson(['base', '+base-get', '--base-token', base.token, ...asArgs()], signal).catch(() => ({ ok: false }))
+    const brandTask = resolveEffectiveBrand(signal)
+    const liveTask = livePeekSpec
+      ? (async () => {
+          let live = await peek(base.token, livePeekSpec.table || '', livePeekSpec.limit || '12', signal)
+          if (!live.ok && livePeekSpec.table) live = await peek(base.token, '', livePeekSpec.limit || '12', signal)
+          return live
+        })()
+      : Promise.resolve(undefined)
+
+    const [detail, brand, live] = await Promise.all([detailTask, brandTask, liveTask])
+    if (detail && detail.ok) {
+      baseName = detail.value?.data?.base?.name
+      url = url || detail.value?.data?.base?.url
     }
-    const brand = await resolveEffectiveBrand(signal)
     url = adaptUrlTextForBrand(url, brand)
 
     const allOk = results.every((entry) => entry.ok)
@@ -3331,6 +3759,7 @@ export function createOperations({ ctx, config = {}, planner }) {
       results,
       warnings,
       summary,
+      ...(live !== undefined ? { live } : {}),
     }
   }
 
@@ -3338,8 +3767,11 @@ export function createOperations({ ctx, config = {}, planner }) {
     status,
     build,
     peek,
+    previewDestructive,
     adjust,
     readSchema,
+    readTableContext,
+    invalidateSchemaCache,
     resolveBase,
     ensureKanban,
     resolveCli,
@@ -3350,6 +3782,7 @@ export function createOperations({ ctx, config = {}, planner }) {
     readOfficialSkillsCatalog,
     readOfficialSkillGuide,
     invalidateOfficialSkillsCache,
+    warmupCatalog,
     compareSemver,
     connectStatus,
     startAppInit,

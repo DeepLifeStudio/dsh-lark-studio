@@ -39,6 +39,35 @@ function jsonResponse(status, body) {
   })
 }
 
+function sseResponse(run) {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (event) => {
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+        } catch {}
+      }
+      try {
+        const payload = await run(send)
+        send({ type: 'done', payload })
+      } catch (err) {
+        send({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+      } finally {
+        controller.close()
+      }
+    },
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+    },
+  })
+}
+
 /** Turn a technical failure into the next thing the user should do. */
 function failureHint(message) {
   const text = String(message ?? '')
@@ -324,7 +353,17 @@ function buildCliAccountRegistration(ops, preferredBrand = 'feishu') {
       product: 'Feishu',
       program: 'lark-cli',
       executable: ops.resolveCliSync() || ops.getCanonicalBundledCliPath(),
+    },
+    prepare: {
+      phase: 'downloading',
+      unprepared: { state: 'not-installed' },
       ready: () => Boolean(ops.resolveCliSync()),
+      run: async (signal) => {
+        const installed = await ops.installCli(signal)
+        if (!installed.ok) {
+          throw new Error(installed.message || 'Feishu component installation failed')
+        }
+      },
     },
     account: { state: 'unchecked' },
     check: 'check',
@@ -527,6 +566,8 @@ export function apply(ctx, config = {}) {
   let skillsHostRef = null
   let skillControlRef = null
   let attachmentsHostRef = null
+  const MODELS_CACHE_TTL_MS = 30000
+  let modelsCache = { at: 0, models: null, promise: null }
   const setLatestActive = (next) => {
     latestActive = next
     if (activeDomain && next && !next.preview && next.url) {
@@ -583,16 +624,48 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  function parseImportDatetime(rawVal) {
+    const str = String(rawVal ?? '').trim()
+    if (!str) return null
+    const m = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{1,2})(?::\d{1,2})?)?$/)
+    if (m) {
+      const y = Number(m[1])
+      const mo = Number(m[2])
+      const d = Number(m[3])
+      if (mo < 1 || mo > 12 || d < 1 || d > 31) return null
+      const datePart = `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+      if (m[4] !== undefined && m[5] !== undefined) {
+        const hh = Number(m[4])
+        const mm = Number(m[5])
+        if (hh > 23 || mm > 59) return datePart
+        return `${datePart} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+      }
+      return datePart
+    }
+    if (/^\d{5}(?:\.\d+)?$/.test(str)) {
+      const serial = Number(str)
+      if (serial >= 25000 && serial <= 75000) {
+        const dt = new Date(Date.UTC(1899, 11, 30) + Math.round(serial * 86400000))
+        const yyyy = dt.getUTCFullYear()
+        const mm = String(dt.getUTCMonth() + 1).padStart(2, '0')
+        const dd = String(dt.getUTCDate()).padStart(2, '0')
+        return `${yyyy}-${mm}-${dd}`
+      }
+    }
+    return null
+  }
+
   function mapRowsToTableFields(rawRows, fields = []) {
     if (!Array.isArray(rawRows) || rawRows.length === 0 || !Array.isArray(fields) || fields.length === 0) {
-      return []
+      return { records: [], skippedFields: [] }
     }
     const normalizedHeaders = new Map()
     const firstRowKeys = Object.keys(rawRows[0] || {})
     for (const k of firstRowKeys) {
       normalizedHeaders.set(k.trim().toLowerCase(), k)
     }
-    return rawRows.map((row) => {
+    const skippedSet = new Set()
+    const records = rawRows.map((row) => {
       const out = {}
       for (const field of fields) {
         const direct = row[field.name]
@@ -612,12 +685,19 @@ export function apply(ctx, config = {}) {
           } else {
             out[field.name] = [str]
           }
+        } else if (field.type === 'datetime') {
+          const parsedDate = parseImportDatetime(str)
+          if (parsedDate) out[field.name] = parsedDate
+          else skippedSet.add(field.name)
         } else if (field.type === 'text') {
           out[field.name] = str
+        } else {
+          skippedSet.add(field.name)
         }
       }
       return out
     }).filter((r) => Object.keys(r).length > 0)
+    return { records, skippedFields: [...skippedSet] }
   }
   const ops = createOperations({
     ctx,
@@ -632,6 +712,36 @@ export function apply(ctx, config = {}) {
     },
     planner,
   })
+
+  async function inspectDestructiveConfirm(token, planned, table, lang, confirm, signal) {
+    if (confirm === true) return { proceed: true, ops: planned }
+    const preview = typeof ops.previewDestructive === 'function'
+      ? await ops.previewDestructive(token, planned, { table }, signal)
+      : { ops: planned, previewOps: planned, zeroMatches: [] }
+    const isEn = lang === 'en'
+    if (preview.zeroMatches.length > 0 && preview.ops.length === 0) {
+      return {
+        proceed: false,
+        emptyMatch: true,
+        reply: isEn
+          ? 'No matching records were found, so nothing was deleted.'
+          : '没有找到符合条件的记录，未删除任何数据。',
+      }
+    }
+    const risky = destructiveChanges(preview.previewOps, lang)
+    if (risky.length > 0) {
+      return {
+        proceed: false,
+        needsConfirm: true,
+        destructive: risky,
+        ops: preview.ops,
+        summary: isEn
+          ? ['These changes cannot be undone:', ...risky.map((line) => `· ${line}`), 'Confirm before proceeding.'].join('\n')
+          : ['这几处改了没法撤销：', ...risky.map((line) => `· ${line}`), '确认后我再动手。'].join('\n'),
+      }
+    }
+    return { proceed: true, ops: preview.ops }
+  }
 
   ctx.effect(() =>
     ctx.tools.register({
@@ -823,29 +933,29 @@ export function apply(ctx, config = {}) {
         const base = await ops.resolveBase(options.base, exec.signal)
         if (!planned) {
           if (!instruction) throw new Error(isEn ? 'Describe what to change, e.g. "Add an Owner column".' : '说一下想怎么改，例如「再加一列负责人」。')
-          const schema = await ops.readSchema(base.token, exec.signal)
-          let liveRecords = await ops.peek(base.token, options.table || '', '50', exec.signal)
-          if (!liveRecords.ok) liveRecords = await ops.peek(base.token, '', '50', exec.signal)
+          const { schema, liveRecords } = await ops.readTableContext(base.token, options.table || '', '100', exec.signal)
           const result = await adjustPlanner.plan({ instruction, lang }, schema, liveRecords, exec.signal)
           if (!result.ok) throw new Error(result.message)
           planned = result.ops
         }
 
-        const risky = destructiveChanges(planned, lang)
-        if (risky.length > 0 && options.confirm !== true) {
+        const check = await inspectDestructiveConfirm(base.token, planned, options.table, lang, options.confirm, exec.signal)
+        if (check.emptyMatch) {
+          return { ok: true, baseName: base.name, url: base.url, summary: check.reply }
+        }
+        if (check.needsConfirm) {
           return {
             ok: true,
             needsConfirm: true,
-            destructive: risky,
-            ops: planned,
-            summary: isEn
-              ? ['These changes cannot be undone:', ...risky.map((line) => `· ${line}`), 'Confirm before proceeding.'].join('\n')
-              : ['这几处改了没法撤销：', ...risky.map((line) => `· ${line}`), '确认后我再动手。'].join('\n'),
+            destructive: check.destructive,
+            ops: check.ops,
+            summary: check.summary,
             hint: isEn
               ? 'Once the user confirms, call this tool again with confirm=true.'
               : '用户确认后，带 confirm=true 再调用一次即可执行。',
           }
         }
+        planned = check.ops
 
         const adjusted = await ops.adjust(base.token, planned, { table: options.table, lang }, exec.signal)
         setLatestActive({
@@ -980,10 +1090,14 @@ export function apply(ctx, config = {}) {
 
             try {
               if (method === 'GET' && route === '/state') {
+                const force = url.searchParams.get('force') === '1'
                 const controller = new AbortController()
                 const timer = setTimeout(() => controller.abort(), 20000)
                 try {
-                  const state = await ops.connectStatus(controller.signal)
+                  const state = await ops.connectStatus(controller.signal, { force })
+                  if (state && state.stage === 'ready' && typeof ops.warmupCatalog === 'function') {
+                    ops.warmupCatalog()
+                  }
                   return jsonResponse(200, { ok: true, ...state, active: latestActive })
                 } finally {
                   clearTimeout(timer)
@@ -995,62 +1109,90 @@ export function apply(ctx, config = {}) {
               }
 
               if (method === 'GET' && route === '/models') {
+                const force = url.searchParams.get('force') === '1'
                 let current = { provider: 'deepseek-account', model: 'deepseek-flash' }
                 try {
                   current = adjustPlanner.route()
                 } catch {}
 
-                const models = []
-                const seen = new Set()
+                const fetchModelsList = async () => {
+                  const models = []
+                  const seen = new Set()
 
-                function addModel(id, name, provider, inputModalities) {
-                  if (!id) return
-                  const key = `${provider}:${id}`
-                  if (seen.has(key)) return
-                  seen.add(key)
-                  models.push({
-                    id,
-                    name: name || id,
-                    provider,
-                    ...(Array.isArray(inputModalities) ? { inputModalities } : {}),
-                  })
-                }
-
-                try {
-                  const providers = ctx.llm?.listProviders?.() || []
-                  for (const p of providers) {
-                    const providerId = p.id || p.provider || p
-                    try {
-                      let list = []
-                      if (typeof ctx.llm?.listModels === 'function') {
-                        list = await ctx.llm.listModels(providerId)
-                      } else {
-                        const reg = ctx.llm?.adapters?.get?.(providerId)
-                        if (reg?.adapter?.listModels) {
-                          list = await reg.adapter.listModels(providerId)
-                        }
-                      }
-                      if (Array.isArray(list)) {
-                        for (const m of list) addModel(m.id, m.name, providerId, m.inputModalities)
-                      }
-                    } catch (e) {
-                      try {
-                        const reg = ctx.llm?.adapters?.get?.(providerId)
-                        if (reg?.adapter?.listModels) {
-                          const list = await reg.adapter.listModels(providerId)
-                          if (Array.isArray(list)) {
-                            for (const m of list) addModel(m.id, m.name, providerId, m.inputModalities)
-                          }
-                        }
-                      } catch {}
-                    }
+                  function addModel(id, name, provider, inputModalities) {
+                    if (!id) return
+                    const key = `${provider}:${id}`
+                    if (seen.has(key)) return
+                    seen.add(key)
+                    models.push({
+                      id,
+                      name: name || id,
+                      provider,
+                      ...(Array.isArray(inputModalities) ? { inputModalities } : {}),
+                    })
                   }
-                } catch (err) {
-                  console.warn('[dsh-lark] Failed to query ctx.llm models:', err)
+
+                  try {
+                    const providers = ctx.llm?.listProviders?.() || []
+                    const lists = await Promise.all(
+                      providers.map(async (p) => {
+                        const providerId = p.id || p.provider || p
+                        try {
+                          let list = []
+                          if (typeof ctx.llm?.listModels === 'function') {
+                            list = await ctx.llm.listModels(providerId)
+                          } else {
+                            const reg = ctx.llm?.adapters?.get?.(providerId)
+                            if (reg?.adapter?.listModels) {
+                              list = await reg.adapter.listModels(providerId)
+                            }
+                          }
+                          return { providerId, list: Array.isArray(list) ? list : [] }
+                        } catch {
+                          try {
+                            const reg = ctx.llm?.adapters?.get?.(providerId)
+                            if (reg?.adapter?.listModels) {
+                              const list = await reg.adapter.listModels(providerId)
+                              return { providerId, list: Array.isArray(list) ? list : [] }
+                            }
+                          } catch {}
+                          return { providerId, list: [] }
+                        }
+                      }),
+                    )
+                    for (const { providerId, list } of lists) {
+                      for (const m of list) addModel(m.id, m.name, providerId, m.inputModalities)
+                    }
+                  } catch (err) {
+                    console.warn('[dsh-lark] Failed to query ctx.llm models:', err)
+                  }
+                  return models
                 }
 
-                if (current.model && !seen.has(`${current.provider}:${current.model}`)) {
-                  addModel(current.model, current.model, current.provider)
+                let cachedModels
+                if (!force && modelsCache.models && (Date.now() - modelsCache.at) < MODELS_CACHE_TTL_MS) {
+                  cachedModels = modelsCache.models
+                } else if (!force && modelsCache.promise) {
+                  cachedModels = await modelsCache.promise
+                } else {
+                  const task = fetchModelsList().then((list) => {
+                    if (list.length > 0) {
+                      modelsCache = { at: Date.now(), models: list, promise: null }
+                    } else {
+                      modelsCache = { at: 0, models: null, promise: null }
+                    }
+                    return list
+                  }).catch((err) => {
+                    modelsCache = { at: 0, models: null, promise: null }
+                    throw err
+                  })
+                  modelsCache = { at: modelsCache.at, models: modelsCache.models, promise: task }
+                  cachedModels = await task
+                }
+
+                const models = cachedModels.slice()
+                if (current.model && !models.some((m) => m.provider === current.provider && m.id === current.model)) {
+                  models.push({ id: current.model, name: current.model, provider: current.provider })
                 }
 
                 return jsonResponse(200, { ok: true, current, models })
@@ -1170,45 +1312,26 @@ export function apply(ctx, config = {}) {
                         id: primarySource.id,
                         name: primarySource.name,
                         totalRows: primarySource.totalRows,
+                        importRows: primarySource.importRows ?? primarySource.totalRows,
+                        importLimit: primarySource.importLimit ?? 1000,
+                        truncatedRows: primarySource.truncatedRows ?? 0,
                       },
                     }
                   }
                   return planned
                 }
                 if (body.stream) {
-                  const encoder = new TextEncoder()
-                  const stream = new ReadableStream({
-                    async start(controller) {
-                      const onDelta = (event) => {
-                        try {
-                          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
-                        } catch {}
-                      }
-                      try {
-                        const planned = await planner.plan(body.sentence, undefined, undefined, {
-                          model: body.model,
-                          provider: body.provider,
-                          currentPlan: body.currentPlan,
-                          attachmentContext: resolved.attachmentContext,
-                          imageBlocks: resolved.imageBlocks,
-                          lang,
-                          onDelta,
-                        })
-                        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'done', payload: attachPlanSource(planned) })}\n\n`))
-                      } catch (err) {
-                        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'error', error: String(err) })}\n\n`))
-                      } finally {
-                        controller.close()
-                      }
-                    },
-                  })
-                  return new Response(stream, {
-                    status: 200,
-                    headers: {
-                      'content-type': 'text/event-stream; charset=utf-8',
-                      'cache-control': 'no-cache, no-transform',
-                      'x-accel-buffering': 'no',
-                    },
+                  return sseResponse(async (onDelta) => {
+                    const planned = await planner.plan(body.sentence, undefined, undefined, {
+                      model: body.model,
+                      provider: body.provider,
+                      currentPlan: body.currentPlan,
+                      attachmentContext: resolved.attachmentContext,
+                      imageBlocks: resolved.imageBlocks,
+                      lang,
+                      onDelta,
+                    })
+                    return attachPlanSource(planned)
                   })
                 }
                 const planned = await planner.plan(body.sentence, undefined, undefined, {
@@ -1234,10 +1357,26 @@ export function apply(ctx, config = {}) {
                   plan = planned.plan
                 }
                 let importRecords = undefined
+                const importWarnings = []
                 if (body.importAttachmentId) {
                   const staged = fileStaging.get(body.importAttachmentId)
                   if (staged && staged.kind === 'table' && Array.isArray(staged.rows) && plan.tables?.[0]?.fields) {
-                    importRecords = mapRowsToTableFields(staged.rows, plan.tables[0].fields)
+                    const mapped = mapRowsToTableFields(staged.rows, plan.tables[0].fields)
+                    importRecords = mapped.records
+                    if (staged.truncatedRows > 0) {
+                      importWarnings.push(
+                        lang === 'en'
+                          ? `File "${staged.name}" has ${staged.totalRows} rows; imported the first ${staged.importRows} rows (auto-import limit: ${staged.importLimit}).`
+                          : `文件「${staged.name}」共 ${staged.totalRows} 行，受单次自动导入上限（${staged.importLimit} 行）限制，已导入前 ${staged.importRows} 行。`,
+                      )
+                    }
+                    if (mapped.skippedFields.length > 0) {
+                      importWarnings.push(
+                        lang === 'en'
+                          ? `Skipped columns that cannot be auto-imported from raw text (e.g. Person or unparseable dates): ${mapped.skippedFields.join(', ')}.`
+                          : `以下列暂不支持从文本自动写入（如人员列或无法识别的日期格式），已保留空值：${mapped.skippedFields.join('、')}。`,
+                      )
+                    }
                   }
                 }
                 const result = await ops.build(plan, {
@@ -1245,6 +1384,7 @@ export function apply(ctx, config = {}) {
                   kanban: body.kanban,
                   sample: body.sample,
                   importRecords,
+                  importWarnings,
                 })
                 return jsonResponse(result.ok ? 200 : 500, result)
               }
@@ -1259,48 +1399,7 @@ export function apply(ctx, config = {}) {
                 const resolved = await resolveAttachmentInputs(body.attachments)
 
                 if (isCollab) {
-                  if (body.stream) {
-                    const encoder = new TextEncoder()
-                    const stream = new ReadableStream({
-                      async start(controller) {
-                        const onDelta = (event) => {
-                          try {
-                            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
-                          } catch {}
-                        }
-                        try {
-                          const collabRes = await ops.dispatchCollab({
-                            instruction,
-                            history: body.history,
-                            model: body.model,
-                            provider: body.provider,
-                            attachmentContext: resolved.attachmentContext,
-                            imageBlocks: resolved.imageBlocks,
-                            confirmSkill: body.confirmSkill === true,
-                            skillSteps: body.skillSteps,
-                            skillName: body.skillName,
-                            lang,
-                            onDelta,
-                          })
-                          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'done', payload: collabRes })}\n\n`))
-                        } catch (err) {
-                          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'error', error: String(err) })}\n\n`))
-                        } finally {
-                          controller.close()
-                        }
-                      },
-                    })
-                    return new Response(stream, {
-                      status: 200,
-                      headers: {
-                        'content-type': 'text/event-stream; charset=utf-8',
-                        'cache-control': 'no-cache, no-transform',
-                        'x-accel-buffering': 'no',
-                      },
-                    })
-                  }
-
-                  const collabRes = await ops.dispatchCollab({
+                  const runCollabCall = (onDelta) => ops.dispatchCollab({
                     instruction,
                     history: body.history,
                     model: body.model,
@@ -1311,70 +1410,135 @@ export function apply(ctx, config = {}) {
                     skillSteps: body.skillSteps,
                     skillName: body.skillName,
                     lang,
+                    ...(onDelta ? { onDelta } : {}),
                   })
-                  return jsonResponse(200, collabRes)
+                  if (body.stream) return sseResponse(runCollabCall)
+                  return jsonResponse(200, await runCollabCall())
                 }
 
-                let planned = Array.isArray(body.ops) && body.ops.length > 0 ? body.ops : undefined
-                let aiReply = undefined
-                if (!planned) {
-                  const schema = await ops.readSchema(token)
-                  let liveRecords = await ops.peek(token, body.table || '', '50')
-                  if (!liveRecords.ok) liveRecords = await ops.peek(token, '', '50')
-                  const result = await adjustPlanner.plan({
-                    instruction,
-                    history: body.history,
-                    model: body.model,
-                    provider: body.provider,
+                const runTableAdjust = async (onDelta) => {
+                  let planned = Array.isArray(body.ops) && body.ops.length > 0 ? body.ops : undefined
+                  let aiReply = undefined
+                  let sampledMeta = null
+                  if (!planned) {
+                    onDelta?.({ type: 'stage', stage: 'reading_schema' })
+                    const { schema, liveRecords } = await ops.readTableContext(token, body.table || '', '100')
+                    if (liveRecords.ok && liveRecords.more) {
+                      sampledMeta = { sampled: true, sampledCount: Array.isArray(liveRecords.rows) ? liveRecords.rows.length : 0 }
+                    }
+                    onDelta?.({ type: 'stage', stage: 'thinking' })
+                    const result = await adjustPlanner.plan({
+                      instruction,
+                      history: body.history,
+                      model: body.model,
+                      provider: body.provider,
+                      table: body.table,
+                      attachmentContext: resolved.attachmentContext,
+                      imageBlocks: resolved.imageBlocks,
+                      lang,
+                      onDelta,
+                    }, schema, liveRecords)
+                    if (!result.ok) {
+                      return { status: 422, body: result }
+                    }
+                    if (result.type === 'collab') {
+                      const tableSnippet = liveRecords.ok && Array.isArray(liveRecords.rows)
+                        ? JSON.stringify(liveRecords.rows.slice(0, 10)).slice(0, 2000)
+                        : ''
+                      const bridgedHistory = [
+                        ...(Array.isArray(body.history) ? body.history : []),
+                        ...(tableSnippet
+                          ? [{
+                              role: 'assistant',
+                              text: isEn
+                                ? `Active Feishu Base context (token=${token}, table=${liveRecords.table || body.table || ''}, sample=${tableSnippet})`
+                                : `当前打开的多维表格上下文（token=${token}，表=${liveRecords.table || body.table || ''}，部分样本=${tableSnippet}）`,
+                            }]
+                          : []),
+                      ]
+                      const collabRes = await ops.dispatchCollab({
+                        instruction: result.instruction || instruction,
+                        history: bridgedHistory,
+                        model: body.model,
+                        provider: body.provider,
+                        attachmentContext: resolved.attachmentContext,
+                        imageBlocks: resolved.imageBlocks,
+                        lang,
+                        onDelta,
+                      })
+                      return { status: 200, body: collabRes }
+                    }
+                    if (result.type === 'answer' || (!result.ops || result.ops.length === 0)) {
+                      const fallback = isEn ? 'Done.' : '已为您查询完成。'
+                      return {
+                        status: 200,
+                        body: {
+                          ok: true,
+                          type: 'answer',
+                          summary: result.reply || fallback,
+                          reply: result.reply || fallback,
+                          ...(sampledMeta || {}),
+                        },
+                      }
+                    }
+                    planned = result.ops
+                    aiReply = result.reply
+                  }
+
+                  const check = await inspectDestructiveConfirm(token, planned, body.table, lang, body.confirm)
+                  if (check.emptyMatch) {
+                    return {
+                      status: 200,
+                      body: {
+                        ok: true,
+                        type: 'answer',
+                        summary: check.reply,
+                        reply: check.reply,
+                      },
+                    }
+                  }
+                  if (check.needsConfirm) {
+                    return {
+                      status: 200,
+                      body: {
+                        ok: true,
+                        needsConfirm: true,
+                        destructive: check.destructive,
+                        ops: check.ops,
+                        summary: check.summary,
+                      },
+                    }
+                  }
+                  planned = check.ops
+
+                  onDelta?.({ type: 'stage', stage: 'applying_changes' })
+                  const adjusted = await ops.adjust(token, planned, {
                     table: body.table,
-                    attachmentContext: resolved.attachmentContext,
-                    imageBlocks: resolved.imageBlocks,
                     lang,
-                  }, schema, liveRecords)
-                  if (!result.ok) {
-                    return jsonResponse(422, result)
-                  }
-                  if (result.type === 'answer' || (!result.ops || result.ops.length === 0)) {
-                    const fallback = isEn ? 'Done.' : '已为您查询完成。'
-                    return jsonResponse(200, {
-                      ok: true,
-                      type: 'answer',
-                      summary: result.reply || fallback,
-                      reply: result.reply || fallback,
-                    })
-                  }
-                  planned = result.ops
-                  aiReply = result.reply
-                }
-
-                const risky = destructiveChanges(planned, lang)
-                if (risky.length > 0 && body.confirm !== true) {
-                  return jsonResponse(200, {
-                    ok: true,
-                    needsConfirm: true,
-                    destructive: risky,
-                    ops: planned,
-                    summary: [
-                      isEn ? 'These changes cannot be undone:' : '这几处改了没法撤销：',
-                      ...risky.map((line) => `· ${line}`),
-                    ].join('\n'),
+                    withLivePeek: { table: body.table || '', limit: '12' },
                   })
+                  const live = adjusted.live || { ok: false, message: '' }
+
+                  return {
+                    status: 200,
+                    body: {
+                      ...adjusted,
+                      type: 'ops',
+                      planned,
+                      reply: aiReply,
+                      summary: aiReply ? `${aiReply}\n${adjusted.summary}` : adjusted.summary,
+                      live: live.ok
+                        ? { ok: true, fields: live.fields, rows: live.rows, more: live.more, table: live.table }
+                        : { ok: false, message: live.message },
+                    },
+                  }
                 }
 
-                const adjusted = await ops.adjust(token, planned, { table: body.table, lang })
-                let live = await ops.peek(token, body.table || '', '12')
-                if (!live.ok) live = await ops.peek(token, '', '12')
-
-                return jsonResponse(200, {
-                  ...adjusted,
-                  type: 'ops',
-                  planned,
-                  reply: aiReply,
-                  summary: aiReply ? `${aiReply}\n${adjusted.summary}` : adjusted.summary,
-                  live: live.ok
-                    ? { ok: true, fields: live.fields, rows: live.rows, more: live.more, table: live.table }
-                    : { ok: false, message: live.message },
-                })
+                if (body.stream) {
+                  return sseResponse(async (onDelta) => (await runTableAdjust(onDelta)).body)
+                }
+                const tableRes = await runTableAdjust()
+                return jsonResponse(tableRes.status, tableRes.body)
               }
 
               return jsonResponse(404, { ok: false, error: 'unknown route' })

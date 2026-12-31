@@ -23,11 +23,21 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const { useCallback, useEffect, useMemo, useRef, useState } = React
+    const memo = typeof React.memo === 'function' ? React.memo : (comp) => comp
     let NativeSwitch = null
+    let NativeMarkdownText = null
     try {
-      const uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      let uiPrimitives = null
+      try {
+        uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client')
+      } catch {
+        uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      }
       if (uiPrimitives && typeof uiPrimitives.Switch === 'function') {
         NativeSwitch = uiPrimitives.Switch
+      }
+      if (uiPrimitives && uiPrimitives.MarkdownText) {
+        NativeMarkdownText = uiPrimitives.MarkdownText
       }
     } catch {}
 
@@ -394,12 +404,14 @@ window.__ModuleLoader__.load({
       'toast.cleared': '已清空对话',
       'toast.stopped': '已停止',
       'toast.built': '表格已创建',
+      'toast.builtWithNotes': '表格已创建，请查看导入提示',
       'toast.refined': '已更新方案',
       'toast.kept': '已保留当前草稿，可点击右上角「确认建表」',
       'toast.draftCleared': '已收起刚才的设计草稿',
 
       'model.label': '切换模型',
       'model.loading': '加载模型…',
+      'model.visionCapable': '支持识图',
 
       'busy.planning': '构思中…',
       'busy.planningSub': '正在理解需求并准备方案',
@@ -419,6 +431,11 @@ window.__ModuleLoader__.load({
       'preview.build': '确认建表',
       'preview.back': '返回',
       'preview.replyClose': '收起',
+      'preview.renameHint': '点击可直接改名',
+      'preview.removeCol': '移除「%s」列',
+      'preview.colRemoved': '已移除「%s」列',
+      'preview.optSample': '写入示例数据',
+      'preview.optKanban': '自动建看板',
 
       'view.back': '返回',
       'view.collabTitle': '飞书协同',
@@ -450,10 +467,16 @@ window.__ModuleLoader__.load({
       'view.skillTitle': '待确认操作',
       'view.skillPending': '待确认',
       'view.skillDone': '已执行',
+      'view.skillFailed': '执行失败',
+      'view.skillRetry': '重新执行',
       'view.skillCancelled': '已取消',
       'view.skillCancel': '取消',
       'view.skillCmdShow': '查看命令详情',
       'view.skillCmdHide': '收起命令详情',
+      'view.sampledNote': '注：当前表格数据较多，以上分析仅基于前 {n} 条样本',
+      'md.copy': '复制',
+      'md.copied': '已复制',
+      'md.footnotes': '脚注',
       'view.resizeTip': '拖拽调整宽度，双击恢复默认',
       'view.webviewLoading': '正在载入飞书多维表格…',
       'view.webviewError': '表格载入失败',
@@ -501,11 +524,15 @@ window.__ModuleLoader__.load({
       'file.uploadFailed': '文件上传未完成，请重试',
       'file.uploadingWait': '文件正在上传，请稍候…',
       'file.visionUnsupported': '当前模型不支持识图，请切换支持视觉的模型或改传文档',
+      'file.switchVision': '切换到 {name}',
       'file.importBadge': '将导入 {n} 条真实数据',
+      'file.importTruncatedBadge': '共 {total} 行，将导入前 {n} 条',
       'file.defaultPrompt': '已上传 {n} 个文件',
       'busy.planningTable': '正在规划多维表格结构…',
       'busy.buildingPreview': '正在组装预览表与示例数据…',
       'busy.routingCollab': '正在进入飞书协同…',
+      'busy.readingSchema': '正在读取表格结构与样本…',
+      'busy.applyingChanges': '正在更新飞书多维表格…',
       'busy.writing': '正在整理回复…',
       'composer.queued': '将在完成后发送：',
       'composer.cancelQueue': '取消',
@@ -525,6 +552,7 @@ window.__ModuleLoader__.load({
       'gate.noTool.hint': '组件自动下载完成后将直接进入下一步。',
       'gate.noApp.title': '关联你的飞书',
       'gate.noApp.body': '在飞书页面填个名称并确认默认权限（约 1 分钟）',
+      'gate.noApp.tip': '打开后只需填写应用名并确认；如遇「需要管理员审核」，联系公司飞书管理员通过，或展开下方填写已有应用凭据。',
       'gate.noApp.cta': '前往飞书创建',
       'gate.noApp.done': '已完成，检测',
       'gate.noApp.checking': '正在检测…',
@@ -575,9 +603,14 @@ window.__ModuleLoader__.load({
       'account.reauthBanner': '飞书授权已过期，重新授权后可继续操作（若频繁过期请在开放平台开启「刷新 user_access_token」）',
       'account.reauthCta': '重新授权',
       'account.allReady': '全域协同能力已就绪',
-      'account.grantAll': '补充授权',
+      'account.coreReady': '日常核心能力已就绪',
+      'account.scopeCore': '日常高频',
+      'account.scopeExtendedShow': '更多扩展能力 ({n})',
+      'account.scopeExtendedHide': '收起扩展能力',
+      'account.grantAll': '补充核心授权',
+      'account.grantOptional': '按需补充扩展权限',
       'account.granting': '正在等待确认…',
-      'account.logout': '退出登录',
+      'account.logout': '退出并解绑',
       'account.unbind': '解绑应用',
       'account.logoutTitle': '退出并解绑当前飞书连接？',
       'account.logoutBody': '将清除「%s」的本地登录态并解绑当前应用，方便切换其他账号或企业应用',
@@ -672,12 +705,14 @@ window.__ModuleLoader__.load({
       'toast.cleared': 'Conversation cleared',
       'toast.stopped': 'Stopped',
       'toast.built': 'Base created',
+      'toast.builtWithNotes': 'Base created (check import notes)',
       'toast.refined': 'Blueprint updated',
       'toast.kept': 'Draft kept as-is — click Create Base when ready',
       'toast.draftCleared': 'Draft closed',
 
       'model.label': 'Switch model',
       'model.loading': 'Loading…',
+      'model.visionCapable': 'Vision',
 
       'busy.planning': 'Designing…',
       'busy.planningSub': 'Understanding your request',
@@ -697,6 +732,11 @@ window.__ModuleLoader__.load({
       'preview.build': 'Create Base',
       'preview.back': 'Back',
       'preview.replyClose': 'Dismiss',
+      'preview.renameHint': 'Click to rename',
+      'preview.removeCol': 'Remove column "%s"',
+      'preview.colRemoved': 'Removed column "%s"',
+      'preview.optSample': 'Include sample rows',
+      'preview.optKanban': 'Create Kanban view',
 
       'view.back': 'Back',
       'view.collabTitle': 'Lark Assistant',
@@ -728,10 +768,16 @@ window.__ModuleLoader__.load({
       'view.skillTitle': 'Confirm action',
       'view.skillPending': 'Pending',
       'view.skillDone': 'Executed',
+      'view.skillFailed': 'Failed',
+      'view.skillRetry': 'Retry',
       'view.skillCancelled': 'Cancelled',
       'view.skillCancel': 'Cancel',
       'view.skillCmdShow': 'Command details',
       'view.skillCmdHide': 'Hide command',
+      'view.sampledNote': 'Note: Table has more rows; analysis is based on the first {n} sampled rows',
+      'md.copy': 'Copy',
+      'md.copied': 'Copied',
+      'md.footnotes': 'Footnotes',
       'view.resizeTip': 'Drag to resize, double-click to reset',
       'view.webviewLoading': 'Loading Feishu Base…',
       'view.webviewError': 'Failed to load table',
@@ -779,11 +825,15 @@ window.__ModuleLoader__.load({
       'file.uploadFailed': 'File upload failed. Please try again.',
       'file.uploadingWait': 'Uploading file…',
       'file.visionUnsupported': 'Selected model does not support images. Switch model or attach a document.',
+      'file.switchVision': 'Switch to {name}',
       'file.importBadge': 'Imports {n} real rows',
+      'file.importTruncatedBadge': 'Imports first {n} of {total} rows',
       'file.defaultPrompt': 'Attached {n} file(s)',
       'busy.planningTable': 'Designing Base structure…',
       'busy.buildingPreview': 'Assembling preview table and sample data…',
       'busy.routingCollab': 'Opening Lark Assistant…',
+      'busy.readingSchema': 'Reading table structure & records…',
+      'busy.applyingChanges': 'Applying changes to Feishu…',
       'busy.writing': 'Drafting response…',
       'composer.queued': 'Queued: ',
       'composer.cancelQueue': 'Cancel',
@@ -803,6 +853,7 @@ window.__ModuleLoader__.load({
       'gate.noTool.hint': 'Proceeds automatically once download finishes.',
       'gate.noApp.title': 'Connect your Feishu app',
       'gate.noApp.body': 'Name your app and accept default permissions (~1 min).',
+      'gate.noApp.tip': 'Just name the app and confirm on the Feishu page. If workspace admin approval is required, ask your Feishu admin or enter existing credentials below.',
       'gate.noApp.cta': 'Open Feishu',
       'gate.noApp.done': 'Done, verify',
       'gate.noApp.checking': 'Checking…',
@@ -853,9 +904,14 @@ window.__ModuleLoader__.load({
       'account.reauthBanner': 'Feishu sign-in expired. Re-authorize to continue (enable "Refresh user_access_token" in Feishu Console to avoid 2-hour expiry).',
       'account.reauthCta': 'Re-authorize',
       'account.allReady': 'All capabilities ready',
-      'account.grantAll': 'Grant permissions',
+      'account.coreReady': 'Core capabilities ready',
+      'account.scopeCore': 'Core',
+      'account.scopeExtendedShow': 'Extended capabilities ({n})',
+      'account.scopeExtendedHide': 'Hide extended',
+      'account.grantAll': 'Grant core permissions',
+      'account.grantOptional': 'Grant optional permissions',
       'account.granting': 'Waiting…',
-      'account.logout': 'Sign out',
+      'account.logout': 'Sign out & unbind',
       'account.unbind': 'Unbind app',
       'account.logoutTitle': 'Sign out and unbind Feishu?',
       'account.logoutBody': 'Clears the local session for “%s” and unbinds the linked app so you can switch accounts or enterprise apps.',
@@ -1346,6 +1402,7 @@ window.__ModuleLoader__.load({
 
 .lw-file-warn {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px 14px 0;
@@ -1353,6 +1410,19 @@ window.__ModuleLoader__.load({
   color: var(--lw-warn, #b45309);
   animation: lw-pill-in var(--dur-micro) var(--ease-out) both;
 }
+.lw-file-warn-switch {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--lw-accent);
+  background: var(--lw-accent-soft);
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: opacity var(--dur-micro) var(--ease-io);
+}
+.lw-file-warn-switch:hover { opacity: 0.85; }
 
 .lw-ring {
   transform: rotate(-90deg);
@@ -1503,7 +1573,9 @@ window.__ModuleLoader__.load({
   background: var(--lw-surface-3);
 }
 .lw-popover-item:focus-visible { outline: none; background: var(--lw-surface-3); }
-.lw-popover-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lw-popover-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.lw-popover-right { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.lw-popover-vision { color: var(--lw-ink-3); display: inline-flex; align-items: center; }
 .lw-popover-check { color: var(--lw-accent); flex: none; }
 
 /* ── Minimal Starter Chips & Animated Collapse ────────────────────────── */
@@ -2070,6 +2142,55 @@ window.__ModuleLoader__.load({
   margin: 0;
   line-height: 1.3;
 }
+.lw-preview-title.is-editable {
+  display: inline-block;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border-radius: var(--r-sm);
+  cursor: text;
+  transition: background var(--dur-micro) var(--ease-io);
+}
+.lw-preview-title.is-editable:hover { background: var(--lw-surface-2); }
+.lw-preview-title-input {
+  font: inherit;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--lw-ink);
+  background: var(--lw-surface);
+  border: 1px solid var(--lw-accent);
+  border-radius: var(--r-sm);
+  padding: 2px 8px;
+  margin-left: -8px;
+  width: min(460px, 100%);
+  outline: none;
+}
+.lw-preview-opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.lw-preview-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-line-2);
+  background: var(--lw-surface);
+  font-size: 11.5px;
+  color: var(--lw-ink-2);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--dur-micro) var(--ease-io), background var(--dur-micro) var(--ease-io), color var(--dur-micro) var(--ease-io);
+}
+.lw-preview-opt.is-on {
+  border-color: color-mix(in srgb, var(--lw-accent) 40%, var(--lw-line-2));
+  background: var(--lw-accent-soft);
+  color: var(--lw-ink);
+}
 .lw-preview-meta {
   display: flex;
   align-items: center;
@@ -2190,8 +2311,40 @@ window.__ModuleLoader__.load({
   font-size: 12px;
   color: var(--lw-ink-2);
 }
-.lw-th-inner { display: inline-flex; align-items: center; gap: 6px; }
-.lw-th-glyph { color: var(--lw-ink-3); }
+.lw-th-inner { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+.lw-th-glyph { color: var(--lw-ink-3); flex: none; }
+.lw-th-name { cursor: text; border-radius: 4px; padding: 1px 3px; margin: -1px -3px; }
+.lw-th-name:hover { background: var(--lw-surface-3); color: var(--lw-ink); }
+.lw-th-input {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--lw-ink);
+  background: var(--lw-surface);
+  border: 1px solid var(--lw-accent);
+  border-radius: 4px;
+  padding: 1px 5px;
+  width: 112px;
+  outline: none;
+}
+.lw-th-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lw-ink-3);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--dur-micro) var(--ease-io), background var(--dur-micro) var(--ease-io), color var(--dur-micro) var(--ease-io);
+}
+.lw-table th:hover .lw-th-rm,
+.lw-table th:focus-within .lw-th-rm { opacity: 0.78; }
+.lw-th-rm:hover { opacity: 1 !important; color: var(--lw-danger); background: color-mix(in srgb, var(--lw-danger) 12%, transparent); }
 .lw-table td {
   padding: 11px 14px;
   border-bottom: 0.5px solid var(--lw-line);
@@ -2544,9 +2697,25 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--lw-warn) 12%, transparent);
   color: var(--lw-warn);
 }
+.lw-action-pill.is-running {
+  background: var(--lw-accent-soft);
+  color: var(--lw-accent);
+}
 .lw-action-pill.is-done {
   background: color-mix(in srgb, var(--lw-ok) 12%, transparent);
   color: var(--lw-ok);
+}
+.lw-action-pill.is-failed {
+  background: color-mix(in srgb, var(--lw-danger) 12%, transparent);
+  color: var(--lw-danger);
+}
+.lw-sampled-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--lw-ink-3);
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 .lw-action-pill.is-done svg path,
 .lw-step.is-done .lw-step-num svg path {
@@ -3160,18 +3329,18 @@ window.__ModuleLoader__.load({
   }
 }
 
-/* ── Hide host conversation bottom composer when Workbench is active ── */
-body:has(.lw) [data-composer-seat],
-body:has(.lw) [data-conversation-region="composer"],
-body:has(.lw) [class*="composerSeat"],
-body:has(.lw) [class*="composerStack"] {
+/* ── Hide host conversation bottom composer ONLY when mounted in conversation.view ── */
+[data-conversation-scroll]:has(.lw.is-conv-view) [data-composer-seat],
+[data-conversation-scroll]:has(.lw.is-conv-view) [data-conversation-region="composer"],
+[data-conversation-scroll]:has(.lw.is-conv-view) [class*="composerSeat"],
+[data-conversation-scroll]:has(.lw.is-conv-view) [class*="composerStack"] {
   display: none !important;
 }
-body:has(.lw) [data-conversation-scroll] {
+[data-conversation-scroll]:has(.lw.is-conv-view) {
   overflow-y: hidden !important;
 }
-body:has(.lw) [data-slot="conversation.session"],
-body:has(.lw) [class*="viewArea"] {
+[data-conversation-content]:has(.lw.is-conv-view) [data-slot="conversation.session"],
+[data-conversation-scroll]:has(.lw.is-conv-view) [class*="viewArea"] {
   height: 100% !important;
   flex: 1 1 100% !important;
   min-height: 0 !important;
@@ -3323,14 +3492,23 @@ body:has(.lw) [class*="viewArea"] {
       return { mounted, phase }
     }
 
+    function toWidthBucket(w) {
+      if (w < 480) return 400
+      if (w < 640) return 560
+      return 1024
+    }
+
     function useContainerSize(ref) {
-      const [width, setWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1024))
+      const [width, setWidth] = useState(() => toWidthBucket(typeof window !== 'undefined' ? window.innerWidth : 1024))
       useEffect(() => {
         const el = ref.current
         if (!el) return undefined
         const update = () => {
           const w = el.clientWidth
-          if (w > 0) setWidth(w)
+          if (w > 0) {
+            const bucket = toWidthBucket(w)
+            setWidth((prev) => (prev === bucket ? prev : bucket))
+          }
         }
         update()
         if (typeof ResizeObserver !== 'undefined') {
@@ -3531,6 +3709,7 @@ body:has(.lw) [class*="viewArea"] {
               (models || []).map((m) => {
                 const k = modelKey(m)
                 const isSelected = k === activeKey
+                const hasVision = Array.isArray(m.inputModalities) && m.inputModalities.includes('image')
                 return h(
                   'button',
                   {
@@ -3545,7 +3724,18 @@ body:has(.lw) [class*="viewArea"] {
                     },
                   },
                   h('span', { className: 'lw-popover-name' }, m.name + (m.kind ? ` ${m.kind}` : '')),
-                  isSelected ? h(Icon, { name: 'check', size: 13, className: 'lw-popover-check' }) : null,
+                  h(
+                    'span',
+                    { className: 'lw-popover-right' },
+                    hasVision
+                      ? h(
+                          'span',
+                          { className: 'lw-popover-vision', title: t('model.visionCapable') },
+                          h(Icon, { name: 'image', size: 12 }),
+                        )
+                      : null,
+                    isSelected ? h(Icon, { name: 'check', size: 13, className: 'lw-popover-check' }) : null,
+                  ),
                 )
               }),
             )
@@ -3587,7 +3777,7 @@ body:has(.lw) [class*="viewArea"] {
       )
     }
 
-    function UnifiedComposer({
+    const UnifiedComposer = memo(function UnifiedComposer({
       value = '',
       onChange = () => {},
       onSubmit = () => {},
@@ -3723,12 +3913,29 @@ body:has(.lw) [class*="viewArea"] {
             )
           : null,
         visionWarning
-          ? h(
-              'div',
-              { className: 'lw-file-warn', role: 'status' },
-              h(Icon, { name: 'alertCircle', size: 12 }),
-              h('span', null, t('file.visionUnsupported')),
-            )
+          ? (() => {
+              const visionCandidate = (models || []).find(
+                (m) => Array.isArray(m.inputModalities) && m.inputModalities.includes('image'),
+              )
+              return h(
+                'div',
+                { className: 'lw-file-warn', role: 'status' },
+                h(Icon, { name: 'alertCircle', size: 12 }),
+                h('span', null, t('file.visionUnsupported')),
+                visionCandidate
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lw-file-warn-switch',
+                        disabled: Boolean(busy),
+                        onClick: () => changeModel(modelKey(visionCandidate)),
+                      },
+                      t('file.switchVision').replace('{name}', visionCandidate.name || visionCandidate.id),
+                    )
+                  : null,
+              )
+            })()
           : null,
         h('textarea', {
           id,
@@ -3827,7 +4034,7 @@ body:has(.lw) [class*="viewArea"] {
           ),
         ),
       )
-    }
+    })
 
     // ── Host Browser Helper (Preserves Sidebar Tab Cleanup) ────────────────
 
@@ -3886,9 +4093,18 @@ body:has(.lw) [class*="viewArea"] {
       return PILL_TONES[(idx >= 0 ? idx : 0) % PILL_TONES.length]
     }
 
-    function PreviewTable({ table, t, refining = false, changedSet = null }) {
+    const PreviewTable = memo(function PreviewTable({ table, t, refining = false, changedSet = null, editable = false, onRenameField = null, onRemoveField = null }) {
       const columns = table.fields || []
       const rows = (table.records ?? []).slice(0, 4)
+      const [editingCol, setEditingCol] = useState(null)
+      const [colDraft, setColDraft] = useState('')
+      const commitRename = (oldName) => {
+        const nextName = colDraft.trim().slice(0, 40)
+        setEditingCol(null)
+        if (nextName && nextName !== oldName && typeof onRenameField === 'function') {
+          onRenameField(oldName, nextName)
+        }
+      }
       return h(
         'div',
         { className: `lw-table-wrap${refining ? ' is-refining' : ''}` },
@@ -3901,8 +4117,10 @@ body:has(.lw) [class*="viewArea"] {
             h(
               'tr',
               null,
-              columns.map((field) => {
+              columns.map((field, colIndex) => {
                 const changed = Boolean(changedSet && changedSet.has(field.name))
+                const isEditing = editable && editingCol === field.name
+                const canRemove = editable && colIndex > 0 && columns.length > 1 && typeof onRemoveField === 'function'
                 return h(
                   'th',
                   {
@@ -3915,7 +4133,55 @@ body:has(.lw) [class*="viewArea"] {
                     'span',
                     { className: 'lw-th-inner' },
                     h(Icon, { name: KIND_ICON[field.type] ?? 'fieldText', size: 12, className: 'lw-th-glyph' }),
-                    h('span', null, field.name),
+                    isEditing
+                      ? h('input', {
+                          className: 'lw-th-input',
+                          type: 'text',
+                          autoFocus: true,
+                          value: colDraft,
+                          onChange: (e) => setColDraft(e.target.value),
+                          onBlur: () => commitRename(field.name),
+                          onKeyDown: (e) => {
+                            if (e.isComposing || e.keyCode === 229) return
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              commitRename(field.name)
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setEditingCol(null)
+                            }
+                          },
+                        })
+                      : h(
+                          'span',
+                          {
+                            className: editable && typeof onRenameField === 'function' ? 'lw-th-name' : undefined,
+                            title: editable && typeof onRenameField === 'function' ? t('preview.renameHint') : undefined,
+                            onClick: editable && typeof onRenameField === 'function'
+                              ? () => {
+                                  setEditingCol(field.name)
+                                  setColDraft(field.name)
+                                }
+                              : undefined,
+                          },
+                          field.name,
+                        ),
+                    canRemove && !isEditing
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'lw-th-rm',
+                            title: t('preview.removeCol').replace('%s', field.name),
+                            'aria-label': t('preview.removeCol').replace('%s', field.name),
+                            onClick: (e) => {
+                              e.stopPropagation()
+                              onRemoveField(field.name)
+                            },
+                          },
+                          h(Icon, { name: 'close', size: 10, strokeWidth: 2 }),
+                        )
+                      : null,
                   ),
                 )
               }),
@@ -3965,7 +4231,7 @@ body:has(.lw) [class*="viewArea"] {
           ),
         ),
       )
-    }
+    })
 
     function Legend({ table, t }) {
       return h(
@@ -4032,6 +4298,55 @@ body:has(.lw) [class*="viewArea"] {
 
     function clearSavedDraft() {
       try { window.localStorage.removeItem(DRAFT_KEY) } catch {}
+    }
+
+    function chatStorageKey(entry) {
+      if (!entry) return ''
+      if (entry.type === 'collab') return 'dsh-lark-chat:collab'
+      const tok = entry.token || baseTokenFrom(entry.url)
+      return tok ? `dsh-lark-chat:${tok}` : ''
+    }
+
+    function readChatHistory(entry) {
+      const key = chatStorageKey(entry)
+      if (!key) return []
+      try {
+        const list = JSON.parse(window.localStorage.getItem(key) || '[]')
+        if (!Array.isArray(list)) return []
+        return list.slice(-40).map((m) => (
+          m && m.skillGuard && m.skillGuard.status === 'running'
+            ? { ...m, skillGuard: { ...m.skillGuard, status: 'failed' } }
+            : m
+        ))
+      } catch {
+        return []
+      }
+    }
+
+    function saveChatHistory(entry, list) {
+      const key = chatStorageKey(entry)
+      if (!key) return
+      try {
+        if (!Array.isArray(list) || list.length === 0) {
+          window.localStorage.removeItem(key)
+          return
+        }
+        const compact = list.slice(-40).map((m) => {
+          if (!m || typeof m !== 'object') return m
+          const copy = { ...m }
+          if (Array.isArray(copy.files)) {
+            copy.files = copy.files.map(({ id, name, kind, previewMeta }) => ({ id, name, kind, previewMeta }))
+          }
+          return copy
+        })
+        window.localStorage.setItem(key, JSON.stringify(compact))
+      } catch {}
+    }
+
+    function clearChatHistory(entry) {
+      const key = chatStorageKey(entry)
+      if (!key) return
+      try { window.localStorage.removeItem(key) } catch {}
     }
 
     function DraftEntry({ draft, t, onResume, onDiscard, disabled }) {
@@ -4532,6 +4847,9 @@ body:has(.lw) [class*="viewArea"] {
           { className: 'lw-sect' },
           h('h2', { className: 'lw-h lw-h-lg', id: 'lw-gate-title' }, title),
           h('p', { className: 'lw-p' }, bodyText),
+          stage === 'no-app'
+            ? h('p', { className: 'lw-meta', style: { marginTop: 4, lineHeight: 1.5 } }, t('gate.noApp.tip'))
+            : null,
         ),
         stage === 'no-auth' && (linkedAppName || linkedAppId)
           ? h(
@@ -4723,7 +5041,7 @@ body:has(.lw) [class*="viewArea"] {
 
     // ── Native Webview (Theme-Aware Loading Veil + Proper Lease Cleanup) ───
 
-    function NativeWebview({ url, visible = true, reloadTick = 0, t }) {
+    const NativeWebview = memo(function NativeWebview({ url, visible = true, reloadTick = 0, t }) {
       const containerRef = useRef(null)
       const webviewInstanceRef = useRef(null)
       const leaseRef = useRef(null)
@@ -4978,7 +5296,7 @@ body:has(.lw) [class*="viewArea"] {
             )
           : null,
       )
-    }
+    })
 
     // ── Upgraded Markdown Renderer (Tables, Code, Links, Quotes, Bold/Italic)
 
@@ -5030,9 +5348,185 @@ body:has(.lw) [class*="viewArea"] {
       return parts
     }
 
-    function renderMarkdownContent(rawText) {
-      if (!rawText) return null
-      const lines = rawText.split('\n')
+    function findUnescapedPipes(line) {
+      const pipes = []
+      let escaped = false
+      let backticks = 0
+      for (let idx = 0; idx < line.length; idx++) {
+        const ch = line[idx]
+        if (escaped) {
+          escaped = false
+          continue
+        }
+        if (ch === '\\') {
+          escaped = true
+          continue
+        }
+        if (ch === '`') {
+          let run = 1
+          while (idx + run < line.length && line[idx + run] === '`') run++
+          if (backticks === 0) backticks = run
+          else if (backticks === run) backticks = 0
+          idx += run - 1
+          continue
+        }
+        if (backticks === 0 && ch === '|') {
+          pipes.push(idx)
+        }
+      }
+      return pipes
+    }
+
+    function unpackInlineTableLine(line) {
+      const sepRe = /\|(?:\s*:?-{2,}:?\s*\|)+/g
+      const pipes = findUnescapedPipes(line)
+      if (pipes.length < 4) return null
+
+      let match
+      while ((match = sepRe.exec(line)) !== null) {
+        const before = line.slice(0, match.index)
+        const after = line.slice(match.index + match[0].length)
+        if (!before.includes('|') && !after.includes('|')) continue
+
+        const sepStart = match.index
+        const sepEnd = sepStart + match[0].length
+        const sepStartPipeIdx = pipes.indexOf(sepStart)
+        if (sepStartPipeIdx < 0) continue
+
+        const sepPipes = findUnescapedPipes(match[0])
+        const colCount = sepPipes.length - 1
+        if (colCount < 1) continue
+
+        const sepEndPipeIdx = sepStartPipeIdx + colCount
+        if (sepEndPipeIdx >= pipes.length || pipes[sepEndPipeIdx] !== sepEnd - 1) continue
+
+        const headerStartPipeIdx = sepStartPipeIdx - (colCount + 1)
+        const headerEndPipeIdx = sepStartPipeIdx - 1
+        if (headerStartPipeIdx < 0) continue
+        if (line.slice(pipes[headerEndPipeIdx] + 1, sepStart).trim() !== '') continue
+
+        const headerStart = pipes[headerStartPipeIdx]
+        const headerRow = line.slice(headerStart, pipes[headerEndPipeIdx] + 1).trim()
+        const sepRow = match[0].trim()
+        const prefix = line.slice(0, headerStart).trim()
+
+        const rows = [headerRow, sepRow]
+        let cursor = sepEndPipeIdx + 1
+        let lastEnd = sepEnd - 1
+        while (cursor + colCount < pipes.length) {
+          const rowStart = pipes[cursor]
+          if (line.slice(lastEnd + 1, rowStart).trim() !== '') break
+          const rowEnd = pipes[cursor + colCount]
+          rows.push(line.slice(rowStart, rowEnd + 1).trim())
+          lastEnd = rowEnd
+          cursor += colCount + 1
+        }
+
+        const suffix = line.slice(lastEnd + 1).trim()
+        return { prefix, rows, suffix }
+      }
+      return null
+    }
+
+    function normalizeMarkdownSource(rawText) {
+      if (!rawText || typeof rawText !== 'string') return ''
+      const normalized = rawText.replace(/\r\n?/g, '\n')
+      const lines = normalized.split('\n')
+      const out = []
+      let inFence = false
+      let fenceChar = ''
+      let fenceLen = 0
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]
+        const trimmed = line.trim()
+
+        if (!inFence) {
+          const fenceOpen = trimmed.match(/^(`{3,}|~{3,})/)
+          if (fenceOpen) {
+            inFence = true
+            fenceChar = fenceOpen[1][0]
+            fenceLen = fenceOpen[1].length
+            out.push(line)
+            continue
+          }
+        } else {
+          const fenceClose = trimmed.match(new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`))
+          if (fenceClose) {
+            inFence = false
+            fenceChar = ''
+            fenceLen = 0
+          }
+          out.push(line)
+          continue
+        }
+
+        // Case 1: Single-line inline GFM table (prose + header + sep + rows + prose on one line)
+        if (trimmed.includes('|') && /-{2,}/.test(trimmed)) {
+          const unpacked = unpackInlineTableLine(line)
+          if (unpacked) {
+            if (unpacked.prefix) {
+              out.push(unpacked.prefix)
+              out.push('')
+            }
+            for (const row of unpacked.rows) out.push(row)
+            if (unpacked.suffix && unpacked.suffix.length < line.length) {
+              out.push('')
+              lines[i] = unpacked.suffix
+              i--
+            } else if (i + 1 < lines.length && lines[i + 1].trim() !== '' && !lines[i + 1].trim().startsWith('|')) {
+              out.push('')
+            }
+            continue
+          }
+        }
+
+        // Case 2: Multi-line GFM table whose header line starts with trailing prose before '|'
+        if (i + 1 < lines.length && /^\|(?:\s*:?-{2,}:?\s*\|)+$/.test(lines[i + 1].trim())) {
+          const sepCols = findUnescapedPipes(lines[i + 1].trim()).length - 1
+          const headerPipes = findUnescapedPipes(line)
+          if (sepCols >= 1 && headerPipes.length >= sepCols + 1) {
+            const headerStart = headerPipes[headerPipes.length - (sepCols + 1)]
+            const prefix = line.slice(0, headerStart).trim()
+            if (prefix) {
+              out.push(prefix)
+              out.push('')
+              out.push(line.slice(headerStart).trim())
+              continue
+            }
+          }
+        }
+
+        out.push(line)
+      }
+
+      return out.join('\n')
+    }
+
+    function MarkdownView({ text, streaming = false, variant = 'body', t }) {
+      const normalized = useMemo(() => normalizeMarkdownSource(text), [text])
+      const copyLabel = t ? t('md.copy') : 'Copy'
+      const copiedLabel = t ? t('md.copied') : 'Copied'
+      const footnotesLabel = t ? t('md.footnotes') : 'Footnotes'
+      const labels = useMemo(
+        () => ({ code: { copyLabel, copiedLabel }, footnotes: footnotesLabel }),
+        [copyLabel, copiedLabel, footnotesLabel],
+      )
+      const fallbackBlocks = useMemo(
+        () => (NativeMarkdownText || !normalized ? null : renderMarkdownContent(normalized, true)),
+        [normalized],
+      )
+      if (!normalized) return null
+      if (NativeMarkdownText) {
+        return h(NativeMarkdownText, { text: normalized, streaming, labels, variant })
+      }
+      return h(React.Fragment, null, fallbackBlocks)
+    }
+
+    function renderMarkdownContent(rawText, alreadyNormalized = false) {
+      const normalized = alreadyNormalized ? (rawText || '') : normalizeMarkdownSource(rawText)
+      if (!normalized) return null
+      const lines = normalized.split('\n')
       const blocks = []
       let i = 0
 
@@ -5175,21 +5669,63 @@ body:has(.lw) [class*="viewArea"] {
       return blocks
     }
 
-    function AssistantBubble({ msg, onRetry, onConfirmSkill, onCancelSkill, busy, t }) {
+    const AssistantBubble = memo(function AssistantBubble({
+      msg,
+      msgIdx,
+      canRetry = false,
+      onRetry,
+      onRetryAt,
+      onConfirmSkill,
+      onConfirmSkillAt,
+      onCancelSkill,
+      onCancelSkillAt,
+      busy,
+      t,
+    }) {
       const [thinkingOpen, setThinkingOpen] = useState(false)
       const [cmdOpen, setCmdOpen] = useState(false)
+
+      const handleConfirmSkill = useCallback(() => {
+        if (onConfirmSkill) onConfirmSkill()
+        else if (onConfirmSkillAt) onConfirmSkillAt(msgIdx)
+      }, [onConfirmSkill, onConfirmSkillAt, msgIdx])
+
+      const handleCancelSkill = useCallback(() => {
+        if (onCancelSkill) onCancelSkill()
+        else if (onCancelSkillAt) onCancelSkillAt(msgIdx)
+      }, [onCancelSkill, onCancelSkillAt, msgIdx])
+
+      const handleRetry = useCallback(() => {
+        if (onRetry) onRetry()
+        else if (onRetryAt) onRetryAt(msgIdx)
+      }, [onRetry, onRetryAt, msgIdx])
 
       if (msg.skillGuard) {
         const g = msg.skillGuard
         const status = g.status || (g.executed ? 'done' : 'pending')
-        const pillClass = status === 'done' ? 'is-done' : status === 'pending' ? 'is-pending' : ''
+        const pillClass = status === 'done'
+          ? 'is-done'
+          : status === 'running'
+            ? 'is-running'
+            : status === 'failed'
+              ? 'is-failed'
+              : status === 'pending'
+                ? 'is-pending'
+                : ''
         const pillText = status === 'done'
           ? t('view.skillDone')
-          : status === 'cancelled'
-            ? t('view.skillCancelled')
-            : t('view.skillPending')
+          : status === 'running'
+            ? t('view.skillRunning')
+            : status === 'failed'
+              ? t('view.skillFailed')
+              : status === 'cancelled'
+                ? t('view.skillCancelled')
+                : t('view.skillPending')
         const titleLabel = g.label ? `${t('view.skillTitle')} · ${g.label}` : t('view.skillTitle')
         const cmdText = g.commandPreview || (Array.isArray(g.steps) ? g.steps.map((s) => `lark-cli ${s.join(' ')}`).join(' && ') : '')
+        const hasConfirmHandler = Boolean(onConfirmSkill || onConfirmSkillAt)
+        const hasCancelHandler = Boolean(onCancelSkill || onCancelSkillAt)
+        const canAct = (status === 'pending' || status === 'failed') && hasConfirmHandler
         return h(
           'div',
           { className: 'lw-msg lw-msg-ai' },
@@ -5202,12 +5738,22 @@ body:has(.lw) [class*="viewArea"] {
               h(
                 'div',
                 { className: 'lw-action-title' },
-                h(Icon, { name: 'shieldCheck', size: 15, style: { color: status === 'done' ? 'var(--lw-ok)' : 'var(--lw-accent)' } }),
+                h(Icon, {
+                  name: 'shieldCheck',
+                  size: 15,
+                  style: {
+                    color: status === 'done'
+                      ? 'var(--lw-ok)'
+                      : status === 'failed'
+                        ? 'var(--lw-danger)'
+                        : 'var(--lw-accent)',
+                  },
+                }),
                 h('span', null, titleLabel),
               ),
               h('span', { className: `lw-action-pill ${pillClass}` }, pillText),
             ),
-            h('div', { className: 'lw-action-body' }, renderMarkdownContent(g.reason || msg.text || '')),
+            h('div', { className: 'lw-action-body' }, h(MarkdownView, { text: g.reason || msg.text || '', variant: 'compact', t })),
             cmdText
               ? h(
                   'div',
@@ -5226,22 +5772,28 @@ body:has(.lw) [class*="viewArea"] {
                   h(AnimatedCollapse, { open: cmdOpen }, h('div', { className: 'lw-action-cmd' }, cmdText)),
                 )
               : null,
-            status === 'pending' && onConfirmSkill
+            (canAct || status === 'running')
               ? h(
                   'div',
                   { className: 'lw-action-foot' },
-                  onCancelSkill
+                  status !== 'running' && hasCancelHandler
                     ? h(
                         Button,
-                        { size: 'sm', variant: 'ghost', disabled: Boolean(busy), onClick: onCancelSkill },
+                        { size: 'sm', variant: 'ghost', disabled: Boolean(busy), onClick: handleCancelSkill },
                         t('view.skillCancel'),
                       )
                     : null,
                   h(
                     Button,
-                    { size: 'sm', variant: 'primary', disabled: Boolean(busy), onClick: onConfirmSkill },
-                    busy ? h(Icon, { name: 'refresh', size: 12, className: 'lw-spin' }) : h(Icon, { name: 'check', size: 12 }),
-                    busy ? t('view.skillRunning') : t('view.skillConfirm'),
+                    { size: 'sm', variant: 'primary', disabled: Boolean(busy) || status === 'running', onClick: handleConfirmSkill },
+                    status === 'running'
+                      ? h(Icon, { name: 'refresh', size: 12, className: 'lw-spin' })
+                      : h(Icon, { name: status === 'failed' ? 'refresh' : 'check', size: 12 }),
+                    status === 'running'
+                      ? t('view.skillRunning')
+                      : status === 'failed'
+                        ? t('view.skillRetry')
+                        : t('view.skillConfirm'),
                   ),
                 )
               : null,
@@ -5257,6 +5809,8 @@ body:has(.lw) [class*="viewArea"] {
         reasoning = (reasoning ? `${reasoning}\n` : '') + thinkMatch[1].trim()
         cleanText = cleanText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
       }
+
+      const showRetry = Boolean(msg.error && (onRetry || (canRetry && onRetryAt)))
 
       return h(
         'div',
@@ -5282,14 +5836,22 @@ body:has(.lw) [class*="viewArea"] {
                 h(AnimatedCollapse, { open: thinkingOpen }, h('div', { className: 'lw-thinking-content' }, reasoning)),
               )
             : null,
-          h('div', null, renderMarkdownContent(cleanText)),
-          msg.error && onRetry
+          h('div', null, h(MarkdownView, { text: cleanText, variant: 'body', t })),
+          msg.sampled
+            ? h(
+                'div',
+                { className: 'lw-sampled-note' },
+                h(Icon, { name: 'alertCircle', size: 11 }),
+                h('span', null, t('view.sampledNote').replace('{n}', String(msg.sampledCount || 100))),
+              )
+            : null,
+          showRetry
             ? h(
                 'div',
                 { className: 'lw-msg-actions' },
                 h(
                   Button,
-                  { size: 'sm', variant: 'ghost', onClick: onRetry },
+                  { size: 'sm', variant: 'ghost', onClick: handleRetry },
                   h(Icon, { name: 'refresh', size: 12 }),
                   t('view.retry'),
                 ),
@@ -5297,7 +5859,7 @@ body:has(.lw) [class*="viewArea"] {
             : null,
         ),
       )
-    }
+    })
 
     // ── Account & Permissions Modal ────────────────────────────────────────
 
@@ -5391,9 +5953,12 @@ body:has(.lw) [class*="viewArea"] {
       { key: 'application', icon: 'shieldCheck' },
     ]
 
-    function AccountModal({ open, onClose, health, connected, scopesInfo, scopesLoading, scopesError, onRetryScopes, syncingAuth, busyAccount, onGrantAll, onLogout, onUnbind, convTabProps, t }) {
+    const CORE_SCOPE_KEYS = new Set(['base', 'calendar', 'task', 'im', 'mail', 'contact', 'docs', 'drive', 'approval'])
+
+    const AccountModal = memo(function AccountModal({ open, onClose, health, connected, scopesInfo, scopesLoading, scopesError, onRetryScopes, syncingAuth, busyAccount, onGrantAll, onLogout, onUnbind, convTabProps, t }) {
       const { mounted, phase } = useAnimatedPresence(open, 160)
       const [confirmMode, setConfirmMode] = useState(null)
+      const [showExtendedScopes, setShowExtendedScopes] = useState(false)
       const boxRef = useRef(null)
       const prevFocusRef = useRef(null)
 
@@ -5444,11 +6009,31 @@ body:has(.lw) [class*="viewArea"] {
       })
       const hasApp = Boolean(health?.app?.appId)
       const verified = Boolean(connected && scopesInfo && scopesInfo.scopesVerified !== false && scopesInfo.userReady !== false)
-      const readyDomains = verified ? domainList.filter((d) => d.ready) : []
-      const offDomains = verified ? domainList.filter((d) => !d.ready) : domainList
-      const readyCount = readyDomains.length
+      const coreDomains = domainList.filter((d) => CORE_SCOPE_KEYS.has(d.key))
+      const extendedDomains = domainList.filter((d) => !CORE_SCOPE_KEYS.has(d.key))
+      const coreReady = verified ? coreDomains.filter((d) => d.ready) : []
+      const coreOff = verified ? coreDomains.filter((d) => !d.ready) : coreDomains
+      const extReady = verified ? extendedDomains.filter((d) => d.ready) : []
+      const extOff = verified ? extendedDomains.filter((d) => !d.ready) : extendedDomains
+      const readyCount = verified ? domainList.filter((d) => d.ready).length : 0
+      const allCoreReady = Boolean(verified && coreDomains.length > 0 && coreOff.length === 0)
       const allReady = Boolean(verified && domainList.length > 0 && readyCount === domainList.length)
       const checkingNow = Boolean(connected && scopesLoading && !scopesInfo)
+      const renderScopeChips = (items) => (
+        h(
+          'div',
+          { className: 'lw-scope-flow' },
+          items.map((item) =>
+            h(
+              'span',
+              { key: item.key, className: `lw-scope-chip ${item.ready ? 'is-ready' : 'is-off'}` },
+              h('span', { className: `lw-dot ${item.ready ? 'is-ok' : ''}` }),
+              h(Icon, { name: item.icon, size: 12, style: { color: 'var(--lw-ink-3)' } }),
+              h('span', null, item.label),
+            ),
+          ),
+        )
+      )
 
       return h(
         'div',
@@ -5619,42 +6204,40 @@ body:has(.lw) [class*="viewArea"] {
                   : h(
                       'div',
                       { className: 'lw-scope-groups' },
-                      readyDomains.length > 0
+                      h(
+                        'div',
+                        { className: 'lw-scope-group' },
+                        h(
+                          'div',
+                          { className: 'lw-scope-group-head' },
+                          `${t('account.scopeCore')} (${coreReady.length}/${coreDomains.length})`,
+                        ),
+                        renderScopeChips([...coreReady, ...coreOff]),
+                      ),
+                      extendedDomains.length > 0
                         ? h(
                             'div',
                             { className: 'lw-scope-group' },
-                            h('div', { className: 'lw-scope-group-head' }, `${t('account.scopeReady')} (${readyDomains.length})`),
                             h(
-                              'div',
-                              { className: 'lw-scope-flow' },
-                              readyDomains.map((item) =>
-                                h(
-                                  'span',
-                                  { key: item.key, className: 'lw-scope-chip is-ready' },
-                                  h('span', { className: 'lw-dot is-ok' }),
-                                  h(Icon, { name: item.icon, size: 12, style: { color: 'var(--lw-ink-3)' } }),
-                                  h('span', null, item.label),
-                                ),
-                              ),
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'lw-details-toggle',
+                                'aria-expanded': showExtendedScopes,
+                                onClick: () => setShowExtendedScopes((v) => !v),
+                              },
+                              h(Icon, { name: 'chevronRight', size: 12, className: `lw-details-chevron${showExtendedScopes ? ' is-open' : ''}` }),
+                              showExtendedScopes
+                                ? t('account.scopeExtendedHide')
+                                : t('account.scopeExtendedShow').replace('{n}', `${extReady.length}/${extendedDomains.length}`),
                             ),
-                          )
-                        : null,
-                      offDomains.length > 0
-                        ? h(
-                            'div',
-                            { className: 'lw-scope-group' },
-                            h('div', { className: 'lw-scope-group-head' }, `${t('account.scopeOff')} (${offDomains.length})`),
                             h(
-                              'div',
-                              { className: 'lw-scope-flow' },
-                              offDomains.map((item) =>
-                                h(
-                                  'span',
-                                  { key: item.key, className: 'lw-scope-chip is-off' },
-                                  h('span', { className: 'lw-dot' }),
-                                  h(Icon, { name: item.icon, size: 12, style: { color: 'var(--lw-ink-3)' } }),
-                                  h('span', null, item.label),
-                                ),
+                              AnimatedCollapse,
+                              { open: showExtendedScopes },
+                              h(
+                                'div',
+                                { style: { paddingTop: 6 } },
+                                renderScopeChips([...extReady, ...extOff]),
                               ),
                             ),
                           )
@@ -5664,9 +6247,17 @@ body:has(.lw) [class*="viewArea"] {
             (connected ? (!allReady && (verified || !checkingNow)) : hasApp)
               ? h(
                   Button,
-                  { size: 'sm', variant: 'primary', disabled: busyAccount || syncingAuth, onClick: onGrantAll, style: { width: '100%' } },
+                  {
+                    size: 'sm',
+                    variant: connected && allCoreReady ? 'default' : 'primary',
+                    disabled: busyAccount || syncingAuth,
+                    onClick: onGrantAll,
+                    style: { width: '100%' },
+                  },
                   syncingAuth ? h(Icon, { name: 'refresh', size: 12, className: 'lw-spin' }) : null,
-                  syncingAuth ? t('account.granting') : t(connected ? 'account.grantAll' : 'account.signInNow'),
+                  syncingAuth
+                    ? t('account.granting')
+                    : t(!connected ? 'account.signInNow' : allCoreReady ? 'account.grantOptional' : 'account.grantAll'),
                 )
               : null,
           ),
@@ -5717,22 +6308,25 @@ body:has(.lw) [class*="viewArea"] {
               : null,
         ),
       )
-    }
+    })
 
     // ── Main Workbench Component ───────────────────────────────────────────
 
     function Workbench(props) {
-      if (props) {
-        const resolved = resolveDshSessionId(props, props.ctx)
+      const propSessionId = props ? (props.sessionId || (props.session && props.session.id) || '') : ''
+      const propCtx = props ? props.ctx : undefined
+      useEffect(() => {
+        const resolved = resolveDshSessionId(props, propCtx)
         if (resolved) currentDshSessionId = resolved
-      }
+      }, [propSessionId, propCtx])
 
       useEffect(() => ensureStyles(), [])
 
       const rootRef = useRef(null)
       const layoutRef = useRef(null)
+      const splitPaneRef = useRef(null)
       const containerWidth = useContainerSize(rootRef)
-      const isCompact = containerWidth < 720
+      const isCompact = containerWidth < 640
       const isNarrow = containerWidth < 480
 
       const t = useMemo(() => translator(props), [props.t])
@@ -5748,9 +6342,12 @@ body:has(.lw) [class*="viewArea"] {
       const [liveReasoning, setLiveReasoning] = useState('')
       const [liveReply, setLiveReply] = useState('')
       const [liveStage, setLiveStage] = useState('')
+      const [liveStatusText, setLiveStatusText] = useState('')
       const [confirmPlan, setConfirmPlan] = useState(null)
       const [savedDraft, setSavedDraft] = useState(readSavedDraft)
       const [history, setHistory] = useState([])
+      const historyRef = useRef(history)
+      historyRef.current = history
       const [attachments, setAttachments] = useState([])
       const [sourceAttachment, setSourceAttachment] = useState(null)
       const uploadAbortsRef = useRef(new Map())
@@ -5805,11 +6402,16 @@ body:has(.lw) [class*="viewArea"] {
 
         const onPointerMove = (moveEvent) => {
           const nextW = Math.round(Math.min(Math.max(initialWidth + (moveEvent.clientX - startX), minW), maxW))
-          setSplitWidth(nextW)
+          splitWidthRef.current = nextW
+          if (splitPaneRef.current) {
+            splitPaneRef.current.style.width = `${nextW}px`
+          }
         }
         const onPointerUp = () => {
+          const finalW = splitWidthRef.current
+          setSplitWidth(finalW)
           setIsResizing(false)
-          try { window.localStorage.setItem('dsh-lark-split-width', String(splitWidthRef.current)) } catch {}
+          try { window.localStorage.setItem('dsh-lark-split-width', String(finalW)) } catch {}
           window.removeEventListener('pointermove', onPointerMove)
           window.removeEventListener('pointerup', onPointerUp)
           window.removeEventListener('pointercancel', onPointerUp)
@@ -5835,6 +6437,10 @@ body:has(.lw) [class*="viewArea"] {
       const [queuedPrompt, setQueuedPrompt] = useState(null)
       const [changedFields, setChangedFields] = useState([])
       const [nudgeBuild, setNudgeBuild] = useState(false)
+      const [buildSamples, setBuildSamples] = useState(true)
+      const [buildKanban, setBuildKanban] = useState(true)
+      const [editingBaseTitle, setEditingBaseTitle] = useState(false)
+      const [baseTitleDraft, setBaseTitleDraft] = useState('')
       const changedTimerRef = useRef(null)
       const nudgeTimerRef = useRef(null)
       const lastRefinePromptRef = useRef('')
@@ -5908,79 +6514,157 @@ body:has(.lw) [class*="viewArea"] {
       const lastSyncedActiveRef = useRef(null)
       const busyRef = useRef(busy)
       busyRef.current = busy
+      const stageRef = useRef(stage)
+      stageRef.current = stage
+      const activeRef = useRef(active)
+      activeRef.current = active
+      const planRef = useRef(plan)
+      planRef.current = plan
 
-      const refreshHealth = useCallback(async () => {
+      const healthInFlightRef = useRef(false)
+      const lastHealthFetchRef = useRef(0)
+
+      const isSameHealthSnapshot = (a, b) => {
+        if (a === b) return true
+        if (!a || !b) return false
+        return (
+          a.stage === b.stage
+          && Boolean(a.cli && a.cli.available) === Boolean(b.cli && b.cli.available)
+          && Boolean(a.cli && a.cli.canAutoInstall) === Boolean(b.cli && b.cli.canAutoInstall)
+          && (a.cli && a.cli.message) === (b.cli && b.cli.message)
+          && (a.app && a.app.appId) === (b.app && b.app.appId)
+          && (a.app && a.app.appName) === (b.app && b.app.appName)
+          && (a.app && a.app.brand) === (b.app && b.app.brand)
+          && Boolean(a.auth && a.auth.ready) === Boolean(b.auth && b.auth.ready)
+          && Boolean(a.auth && a.auth.userReady) === Boolean(b.auth && b.auth.userReady)
+          && (a.auth && a.auth.userName) === (b.auth && b.auth.userName)
+        )
+      }
+
+      const refreshHealth = useCallback(async (force = false) => {
+        const isForced = force === true
+        if (!isForced && healthInFlightRef.current) return
+        healthInFlightRef.current = true
+        lastHealthFetchRef.current = Date.now()
         try {
-          const payload = await authFetch(`${API}/state`).then((r) => r.json())
+          const payload = await authFetch(`${API}/state${isForced ? '?force=1' : ''}`).then((r) => r.json())
           if (!alive.current) return
-          setHealth(payload)
-          setError(null)
+          setHealth((prev) => (isSameHealthSnapshot(prev, payload) ? prev : payload))
+          setError((prev) => (prev ? null : prev))
           if (payload && payload.active && payload.active.updatedAt && !busyRef.current) {
             const incoming = payload.active
             if (!lastSyncedActiveRef.current || incoming.updatedAt > (lastSyncedActiveRef.current.updatedAt || 0)) {
               lastSyncedActiveRef.current = incoming
-              if (incoming.preview && incoming.plan) {
-                setPlan(incoming.plan)
-                setStage('preview')
-              } else if (incoming.url) {
-                setActive(incoming)
-                setStage('view')
+              // Only auto-open from external tools when user is idle on the home screen
+              if (stageRef.current === 'pick' && !activeRef.current && !planRef.current) {
+                if (incoming.preview && incoming.plan) {
+                  setPlan(incoming.plan)
+                  setStage('preview')
+                } else if (incoming.url) {
+                  setActive(incoming)
+                  setHistory(readChatHistory(incoming))
+                  toggleTable(true)
+                  setCompactPane('table')
+                  setStage('view')
+                  setRecent(rememberRecent(incoming))
+                }
+              } else if (incoming.url && !incoming.preview) {
                 setRecent(rememberRecent(incoming))
               }
             }
           }
         } catch {
-          if (alive.current) setHealth({ stage: 'unknown' })
+          if (alive.current) {
+            setHealth((prev) => (prev && prev.stage === 'unknown' ? prev : { stage: 'unknown' }))
+          }
+        } finally {
+          healthInFlightRef.current = false
         }
       }, [])
 
-      // Visibility-aware health check (pauses when hidden, polite interval when connected)
-      const connected = Boolean(health && health.stage === 'ready' && health.auth && health.auth.userReady)
+      const forceRefreshHealth = useCallback(() => refreshHealth(true), [refreshHealth])
+
+      // Track mount lifetime and run initial health check once
       useEffect(() => {
         alive.current = true
-        refreshHealth()
+        refreshHealth(false)
+        return () => {
+          alive.current = false
+        }
+      }, [refreshHealth])
+
+      // Visibility-aware health check (pauses when hidden, throttles focus/visibility bursts)
+      const connected = Boolean(health && health.stage === 'ready' && health.auth && health.auth.userReady)
+      useEffect(() => {
         const intervalMs = connected ? 15000 : 4000
         const timer = setInterval(() => {
-          if (alive.current && (typeof document === 'undefined' || !document.hidden)) refreshHealth()
+          if (alive.current && (typeof document === 'undefined' || !document.hidden)) refreshHealth(false)
         }, intervalMs)
+        const triggerThrottledRefresh = () => {
+          if (!alive.current) return
+          if ((Date.now() - lastHealthFetchRef.current) < 3000) return
+          refreshHealth(false)
+        }
         const onVisible = () => {
-          if (typeof document !== 'undefined' && !document.hidden && alive.current) refreshHealth()
+          if (typeof document !== 'undefined' && !document.hidden) triggerThrottledRefresh()
         }
         const onFocus = () => {
-          if (alive.current) refreshHealth()
+          triggerThrottledRefresh()
         }
         document.addEventListener('visibilitychange', onVisible)
         if (typeof window !== 'undefined') window.addEventListener('focus', onFocus)
         return () => {
-          alive.current = false
           clearInterval(timer)
           document.removeEventListener('visibilitychange', onVisible)
           if (typeof window !== 'undefined') window.removeEventListener('focus', onFocus)
         }
       }, [refreshHealth, connected])
 
-      // Smart auto-scroll: follow stream continuously unless user deliberately scrolled up
+      // Smart auto-scroll (rAF-coalesced to avoid synchronous layout thrashing during streaming)
       useEffect(() => {
         const el = chatStreamRef.current
-        if (stage !== 'view' || !el) return
-        if (autoFollowRef.current) {
+        if (stage !== 'view' || !el || !autoFollowRef.current) return undefined
+        if (typeof requestAnimationFrame !== 'function') {
           el.scrollTop = el.scrollHeight
+          return undefined
         }
+        const rafId = requestAnimationFrame(() => {
+          if (chatStreamRef.current && autoFollowRef.current) {
+            chatStreamRef.current.scrollTop = chatStreamRef.current.scrollHeight
+          }
+        })
+        return () => cancelAnimationFrame(rafId)
       }, [stage, history, busy, liveReasoning, liveReply, liveStage])
 
       // Keep the internal live-thinking box scrolled to the latest line while streaming
       useEffect(() => {
         const box = liveThinkingRef.current
-        if (box && !liveReply) {
+        if (!box || liveReply) return undefined
+        if (typeof requestAnimationFrame !== 'function') {
           box.scrollTop = box.scrollHeight
+          return undefined
         }
+        const rafId = requestAnimationFrame(() => {
+          if (liveThinkingRef.current && !liveReply) {
+            liveThinkingRef.current.scrollTop = liveThinkingRef.current.scrollHeight
+          }
+        })
+        return () => cancelAnimationFrame(rafId)
       }, [liveReasoning, liveReply])
 
-      // Hide host conversation composer via lightweight MutationObserver (no 250ms polling)
+      // Hide host conversation composer ONLY when mounted in conversation.view, scoped to its own scroll container
+      const isConvView = Boolean(props && props.isConversationView)
       useEffect(() => {
+        if (!isConvView) return undefined
+        const scrollHost = rootRef.current && typeof rootRef.current.closest === 'function'
+          ? rootRef.current.closest('[data-conversation-scroll]')
+          : null
+        const scopeRoot = scrollHost || (rootRef.current && rootRef.current.parentElement) || null
+        if (!scopeRoot) return undefined
         const selector = '[data-composer-seat], [data-conversation-region="composer"], [class*="composerSeat"], [class*="composerStack"]'
+        let hideRaf = 0
         const hideSeats = () => {
-          document.querySelectorAll(selector).forEach((seat) => {
+          scopeRoot.querySelectorAll(selector).forEach((seat) => {
             if (seat && !seat.dataset.lwHidden) {
               seat.dataset.lwHidden = 'true'
               seat.style.setProperty('display', 'none', 'important')
@@ -5988,18 +6672,38 @@ body:has(.lw) [class*="viewArea"] {
           })
         }
         hideSeats()
-        const observer = new MutationObserver(hideSeats)
-        if (document.body) observer.observe(document.body, { childList: true, subtree: true })
+        const observer = new MutationObserver((mutations) => {
+          const ownRoot = rootRef.current
+          let hasExternalMutation = false
+          for (let i = 0; i < mutations.length; i++) {
+            const target = mutations[i].target
+            if (!ownRoot || !ownRoot.contains(target)) {
+              hasExternalMutation = true
+              break
+            }
+          }
+          if (!hasExternalMutation || hideRaf) return
+          if (typeof requestAnimationFrame === 'function') {
+            hideRaf = requestAnimationFrame(() => {
+              hideRaf = 0
+              hideSeats()
+            })
+          } else {
+            hideSeats()
+          }
+        })
+        observer.observe(scopeRoot, { childList: true, subtree: true })
         return () => {
           observer.disconnect()
-          document.querySelectorAll(selector).forEach((seat) => {
+          if (hideRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(hideRaf)
+          scopeRoot.querySelectorAll(selector).forEach((seat) => {
             if (seat && seat.dataset.lwHidden === 'true') {
               delete seat.dataset.lwHidden
               seat.style.removeProperty('display')
             }
           })
         }
-      }, [])
+      }, [isConvView])
 
       // Smart desktop auto-focus when entering workspace
       useEffect(() => {
@@ -6010,12 +6714,23 @@ body:has(.lw) [class*="viewArea"] {
         }
       }, [stage, active && active.url])
 
-      // Auto-persist active preview draft so accidental back/tab-switch never loses work
+      // Auto-persist active preview draft (debounced so typing never blocks main thread)
       useEffect(() => {
-        if (stage === 'preview' && plan && Array.isArray(plan.tables)) {
-          setSavedDraft(saveSavedDraft({ plan, sentence, at: Date.now() }))
-        }
+        if (stage !== 'preview' || !plan || !Array.isArray(plan.tables)) return undefined
+        const timer = setTimeout(() => {
+          if (alive.current) {
+            setSavedDraft(saveSavedDraft({ plan, sentence, at: Date.now() }))
+          }
+        }, 300)
+        return () => clearTimeout(timer)
       }, [stage, plan, sentence])
+
+      // Persist per-workspace conversation history (Base token or collab)
+      useEffect(() => {
+        if (stage === 'view' && active) {
+          saveChatHistory(active, history)
+        }
+      }, [stage, active, history])
 
       // Escape cancels destructive confirm card
       useEffect(() => {
@@ -6104,6 +6819,7 @@ body:has(.lw) [class*="viewArea"] {
         setLiveReasoning('')
         setLiveReply('')
         setLiveStage('')
+        setLiveStatusText('')
         showToast({ message: t('toast.stopped') })
       }, [queuedPrompt, showToast, t])
 
@@ -6150,8 +6866,8 @@ body:has(.lw) [class*="viewArea"] {
         try {
           const payload = await post('/build', {
             plan,
-            kanban: true,
-            sample: true,
+            kanban: buildKanban,
+            sample: buildSamples,
             ...(sourceAttachment?.id ? { importAttachmentId: sourceAttachment.id } : {}),
           })
           if (!alive.current) return
@@ -6167,9 +6883,12 @@ body:has(.lw) [class*="viewArea"] {
             clearSavedDraft()
             setSavedDraft(null)
             setActive(item)
-            setHistory([])
+            const initWarnings = Array.isArray(payload.warnings) ? payload.warnings.filter(Boolean) : []
+            setHistory(initWarnings.length > 0 ? [{ role: 'assistant', text: initWarnings.join('\n'), warn: true }] : [])
+            toggleTable(true)
+            setCompactPane('table')
             setStage('view')
-            showToast({ message: t('toast.built') })
+            showToast({ message: initWarnings.length > 0 ? t('toast.builtWithNotes') : t('toast.built') })
           } else {
             setError(payload.message || payload.error || t('error.title'))
           }
@@ -6178,7 +6897,7 @@ body:has(.lw) [class*="viewArea"] {
         } finally {
           if (alive.current) setBusy(null)
         }
-      }, [plan, busy, post, showToast, t])
+      }, [plan, busy, buildKanban, buildSamples, sourceAttachment, post, toggleTable, showToast, t])
 
       /** Background live sync — NEVER wipes chat history. */
       const refreshLive = useCallback(async (item, showFeedback = false) => {
@@ -6218,7 +6937,7 @@ body:has(.lw) [class*="viewArea"] {
         setStage('view')
         setCompactPane('chat')
         setError(null)
-        setHistory([])
+        setHistory(readChatHistory(item))
         setAdjustText('')
         setAdjustError(null)
         setConfirmPlan(null)
@@ -6304,10 +7023,14 @@ body:has(.lw) [class*="viewArea"] {
             text: replyText,
             reasoning: payload.reasoning || null,
             warn: payload.ok === false,
+            ...(payload.sampled ? { sampled: true, sampledCount: payload.sampledCount || 100 } : {}),
           },
         ])
 
         if (payload.type !== 'answer' && payload.type !== 'collab' && payload.type !== 'suggest_table') {
+          if (payload.ok !== false && active && active.type !== 'collab' && active.url) {
+            setWebviewReloadTick((n) => n + 1)
+          }
           if (payload.live && payload.live.ok && payload.live.table && active && payload.live.table !== active.table) {
             const next = { ...active, table: payload.live.table }
             setActive(next)
@@ -6319,9 +7042,10 @@ body:has(.lw) [class*="viewArea"] {
       }, [active, t])
 
       const openCollab = useCallback((initialPrompt) => {
-        setActive({ type: 'collab', name: t('view.collabTitle') })
+        const collabActive = { type: 'collab', name: t('view.collabTitle') }
+        setActive(collabActive)
         setStage('view')
-        setHistory([])
+        setHistory(readChatHistory(collabActive))
         setAdjustText(initialPrompt || '')
         setAdjustError(null)
         setConfirmPlan(null)
@@ -6453,8 +7177,9 @@ body:has(.lw) [class*="viewArea"] {
       const applyAdjust = useCallback(async (overrideText, options = {}) => {
         if (busy) return
         const readyFiles = options.attachments || attachments.filter((a) => a.status === 'ready' && a.id)
+        const currentHistory = historyRef.current || []
         const historyAttachmentIds = []
-        for (const msg of history) {
+        for (const msg of currentHistory) {
           if (msg && msg.role === 'user' && Array.isArray(msg.files)) {
             for (const f of msg.files) {
               if (f && f.id) historyAttachmentIds.push(f.id)
@@ -6475,7 +7200,7 @@ body:has(.lw) [class*="viewArea"] {
           setActive({ type: 'collab', name: t('view.collabTitle') })
           setStage('view')
         }
-        const recentHistory = history
+        const recentHistory = currentHistory
           .filter((msg) => msg && msg.text && !msg.error)
           .map((msg) => ({ role: msg.role === 'user' ? 'user' : 'assistant', text: msg.text }))
           .slice(-8)
@@ -6495,46 +7220,93 @@ body:has(.lw) [class*="viewArea"] {
         setLiveReasoning('')
         setLiveReply('')
         setLiveStage('')
+        setLiveStatusText('')
         setAdjustError(null)
 
         const controller = new AbortController()
         activeRequestAbortRef.current = controller
 
-        try {
-          let payload
-          if (isCollab && typeof window !== 'undefined' && window.fetch) {
-            payload = await postStream('/adjust', {
-              token: token || '',
-              type: 'collab',
-              instruction: text,
-              attachments: attachmentIds,
-              table: (active && active.table) || '',
-              history: recentHistory,
-              model: selectedModel ? selectedModel.id : undefined,
-              provider: selectedModel ? selectedModel.provider : undefined,
-            }, {
-              signal: controller.signal,
-              onEvent: (evt) => {
-                if (evt.type === 'reasoning') setLiveReasoning((prev) => prev + evt.delta)
-                else if (evt.type === 'reply_delta' && evt.delta) {
-                  setLiveReply((prev) => prev + evt.delta)
-                  setLiveStage((prev) => (prev === 'planning_table' || prev === 'building_preview' ? prev : 'writing'))
-                }
-                else if (evt.type === 'stage' && evt.stage) setLiveStage(evt.stage)
-                else if (evt.type === 'text') setLiveStage((prev) => (prev === 'planning_table' || prev === 'building_preview' ? prev : 'writing'))
-              },
-            })
+        let streamRafId = 0
+        let pendingReasoning = ''
+        let pendingReply = ''
+        let pendingStage = null
+        let pendingStatus = null
+        const flushStreamBuffers = () => {
+          streamRafId = 0
+          if (!alive.current || controller.signal.aborted) return
+          if (pendingReasoning) {
+            const delta = pendingReasoning
+            pendingReasoning = ''
+            setLiveReasoning((prev) => prev + delta)
+          }
+          if (pendingReply) {
+            const delta = pendingReply
+            pendingReply = ''
+            setLiveReply((prev) => prev + delta)
+          }
+          if (pendingStage !== null) {
+            const nextStage = pendingStage
+            pendingStage = null
+            if (nextStage === 'writing') {
+              setLiveStage((prev) => (prev === 'planning_table' || prev === 'building_preview' ? prev : 'writing'))
+            } else {
+              setLiveStage(nextStage)
+            }
+          }
+          if (pendingStatus !== null) {
+            const nextStatus = pendingStatus
+            pendingStatus = null
+            setLiveStatusText(nextStatus)
+          }
+        }
+        const scheduleStreamFlush = () => {
+          if (streamRafId) return
+          if (typeof requestAnimationFrame === 'function') {
+            streamRafId = requestAnimationFrame(flushStreamBuffers)
           } else {
-            payload = await post('/adjust', {
-              token: token || '',
-              type: isCollab ? 'collab' : 'base',
-              instruction: text,
-              attachments: attachmentIds,
-              table: (active && active.table) || '',
-              history: recentHistory,
-              model: selectedModel ? selectedModel.id : undefined,
-              provider: selectedModel ? selectedModel.provider : undefined,
-            }, controller.signal)
+            flushStreamBuffers()
+          }
+        }
+
+        try {
+          const reqPayload = {
+            token: token || '',
+            type: isCollab ? 'collab' : 'base',
+            instruction: text,
+            attachments: attachmentIds,
+            table: (active && active.table) || '',
+            history: recentHistory,
+            model: selectedModel ? selectedModel.id : undefined,
+            provider: selectedModel ? selectedModel.provider : undefined,
+          }
+          const payload = typeof window !== 'undefined' && window.fetch
+            ? await postStream('/adjust', reqPayload, {
+                signal: controller.signal,
+                onEvent: (evt) => {
+                  if (evt.type === 'reasoning' && evt.delta) {
+                    pendingReasoning += evt.delta
+                    scheduleStreamFlush()
+                  } else if (evt.type === 'status' && evt.text) {
+                    pendingStatus = evt.text
+                    scheduleStreamFlush()
+                  } else if (evt.type === 'reply_delta' && evt.delta) {
+                    pendingReply += evt.delta
+                    pendingStage = 'writing'
+                    scheduleStreamFlush()
+                  } else if (evt.type === 'stage' && evt.stage) {
+                    pendingStage = evt.stage
+                    pendingStatus = ''
+                    scheduleStreamFlush()
+                  } else if (evt.type === 'text') {
+                    pendingStage = 'writing'
+                    scheduleStreamFlush()
+                  }
+                },
+              })
+            : await post('/adjust', reqPayload, controller.signal)
+          if (streamRafId && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(streamRafId)
+            streamRafId = 0
           }
           if (!alive.current || controller.signal.aborted) return
           if (payload) await finishAdjust(payload)
@@ -6545,15 +7317,140 @@ body:has(.lw) [class*="viewArea"] {
             setHistory((prev) => [...prev, { role: 'assistant', text: humanize(errMsg, t), error: true }])
           }
         } finally {
+          if (streamRafId && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(streamRafId)
+            streamRafId = 0
+          }
           if (activeRequestAbortRef.current === controller) activeRequestAbortRef.current = null
           if (alive.current) {
             setBusy(null)
             setLiveReasoning('')
             setLiveReply('')
             setLiveStage('')
+            setLiveStatusText('')
           }
         }
-      }, [active, adjustText, busy, finishAdjust, history, post, postStream, selectedModel, t])
+      }, [active, adjustText, attachments, busy, finishAdjust, post, postStream, selectedModel, t])
+
+      const handleCancelSkillAt = useCallback((idx) => {
+        if (busyRef.current) return
+        setHistory((prev) => prev.map((m, i) => (
+          i === idx && m.skillGuard ? { ...m, skillGuard: { ...m.skillGuard, status: 'cancelled' } } : m
+        )))
+      }, [])
+
+      const handleConfirmSkillAt = useCallback(async (idx) => {
+        if (busyRef.current) return
+        const current = historyRef.current || []
+        const targetMsg = current[idx]
+        if (!targetMsg || !targetMsg.skillGuard) return
+        const prevUser = [...current.slice(0, idx)].reverse().find((m) => m && m.role === 'user')
+        setHistory((prev) => prev.map((m, i) => (
+          i === idx && m.skillGuard ? { ...m, skillGuard: { ...m.skillGuard, status: 'running' } } : m
+        )))
+        setBusy('adjust')
+        setAdjustError(null)
+        try {
+          const payload = await post('/adjust', {
+            type: 'collab',
+            confirmSkill: true,
+            skillName: targetMsg.skillGuard.skill,
+            skillSteps: targetMsg.skillGuard.steps,
+            instruction: prevUser?.text || '',
+            lang: activeLang,
+            model: selectedModel ? selectedModel.id : undefined,
+            provider: selectedModel ? selectedModel.provider : undefined,
+          })
+          if (!alive.current) return
+          const succeeded = Boolean(payload && payload.ok !== false && payload.type !== 'missing_scope')
+          setHistory((prev) => prev.map((m, i) => (
+            i === idx && m.skillGuard
+              ? { ...m, skillGuard: { ...m.skillGuard, status: succeeded ? 'done' : 'failed' } }
+              : m
+          )))
+          await finishAdjust(payload)
+        } catch (err) {
+          if (alive.current) {
+            setHistory((prev) => [
+              ...prev.map((m, i) => (
+                i === idx && m.skillGuard ? { ...m, skillGuard: { ...m.skillGuard, status: 'failed' } } : m
+              )),
+              { role: 'assistant', text: humanize(err instanceof Error ? err.message : String(err), t), error: true },
+            ])
+          }
+        } finally {
+          if (alive.current) setBusy(null)
+        }
+      }, [activeLang, finishAdjust, post, selectedModel, t])
+
+      const handleRetryAt = useCallback((idx) => {
+        const current = historyRef.current || []
+        const prevUser = [...current.slice(0, idx)].reverse().find((m) => m && m.role === 'user')
+        if (prevUser && prevUser.text) applyAdjust(prevUser.text, { retryIndex: idx })
+      }, [applyAdjust])
+
+      const renamePreviewBaseName = useCallback((nextName) => {
+        const clean = String(nextName || '').trim().slice(0, 48)
+        if (!clean) return
+        setPlan((prev) => (prev ? { ...prev, baseName: clean } : prev))
+      }, [])
+
+      const renamePreviewField = useCallback((tableIdx, oldName, newName) => {
+        const clean = String(newName || '').trim().slice(0, 40)
+        if (!clean || clean === oldName) return
+        setPlan((prev) => {
+          if (!prev || !Array.isArray(prev.tables) || !prev.tables[tableIdx]) return prev
+          const tbl = prev.tables[tableIdx]
+          if ((tbl.fields || []).some((f) => f.name === clean)) return prev
+          const nextFields = (tbl.fields || []).map((f) => (f.name === oldName ? { ...f, name: clean } : f))
+          const nextRecords = (tbl.records || []).map((rec) => {
+            if (!rec || typeof rec !== 'object' || !(oldName in rec)) return rec
+            const nextRec = { ...rec }
+            nextRec[clean] = nextRec[oldName]
+            delete nextRec[oldName]
+            return nextRec
+          })
+          const nextTable = {
+            ...tbl,
+            fields: nextFields,
+            records: nextRecords,
+            ...(tbl.kanbanField === oldName ? { kanbanField: clean } : {}),
+          }
+          const nextTables = prev.tables.map((row, idx) => (idx === tableIdx ? nextTable : row))
+          return { ...prev, tables: nextTables }
+        })
+      }, [])
+
+      const removePreviewField = useCallback((tableIdx, fieldName) => {
+        setPlan((prev) => {
+          if (!prev || !Array.isArray(prev.tables) || !prev.tables[tableIdx]) return prev
+          const tbl = prev.tables[tableIdx]
+          const fields = tbl.fields || []
+          if (fields.length <= 1) return prev
+          const nextFields = fields.filter((f) => f.name !== fieldName)
+          if (nextFields.length === fields.length) return prev
+          const snapshot = prev
+          const nextRecords = (tbl.records || []).map((rec) => {
+            if (!rec || typeof rec !== 'object' || !(fieldName in rec)) return rec
+            const nextRec = { ...rec }
+            delete nextRec[fieldName]
+            return nextRec
+          })
+          const nextTable = {
+            ...tbl,
+            fields: nextFields,
+            records: nextRecords,
+            ...(tbl.kanbanField === fieldName ? { kanbanField: undefined } : {}),
+          }
+          if (nextTable.kanbanField === undefined) delete nextTable.kanbanField
+          const nextTables = prev.tables.map((row, idx) => (idx === tableIdx ? nextTable : row))
+          showToast({
+            message: t('preview.colRemoved').replace('%s', fieldName),
+            onUndo: () => setPlan(snapshot),
+          })
+          return { ...prev, tables: nextTables }
+        })
+      }, [showToast, t])
 
       const planFor = useCallback(async (text) => {
         const readyFiles = attachments.filter((a) => a.status === 'ready' && a.id)
@@ -6604,6 +7501,9 @@ body:has(.lw) [class*="viewArea"] {
             setAttachments([])
             setTweakText('')
             setShowDetails(false)
+            setBuildSamples(true)
+            setBuildKanban(true)
+            setEditingBaseTitle(false)
             setStage('preview')
             return
           }
@@ -6786,12 +7686,17 @@ body:has(.lw) [class*="viewArea"] {
       const clearChat = useCallback(() => {
         if (history.length === 0) return
         const snapshot = history
+        const targetEntry = active
         setHistory([])
+        clearChatHistory(targetEntry)
         showToast({
           message: t('toast.cleared'),
-          onUndo: () => setHistory(snapshot),
+          onUndo: () => {
+            setHistory(snapshot)
+            saveChatHistory(targetEntry, snapshot)
+          },
         })
-      }, [history, showToast, t])
+      }, [active, history, showToast, t])
 
       const copyActiveUrl = useCallback(() => {
         if (!active || !active.url) return
@@ -6867,13 +7772,13 @@ body:has(.lw) [class*="viewArea"] {
                 setScopesInfo(sc)
                 const entries = Object.values(sc.domains || {})
                 if (sc.scopesVerified !== false && entries.length > 0 && entries.every((d) => d.ready)) {
-                  refreshHealth()
+                  refreshHealth(true)
                   break
                 }
               }
               const st = await authFetch(`${API}/connect/login/state`).then((r) => r.json()).catch(() => null)
               if (st && st.ok) {
-                refreshHealth()
+                refreshHealth(true)
                 refreshScopes(true)
                 break
               }
@@ -6893,7 +7798,7 @@ body:has(.lw) [class*="viewArea"] {
           setScopesError(null)
           setShowAccountModal(false)
           if (stage === 'view') restart()
-          await refreshHealth()
+          await refreshHealth(true)
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err))
         } finally {
@@ -6910,7 +7815,7 @@ body:has(.lw) [class*="viewArea"] {
           setScopesError(null)
           setShowAccountModal(false)
           if (stage === 'view') restart()
-          await refreshHealth()
+          await refreshHealth(true)
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err))
         } finally {
@@ -6963,10 +7868,10 @@ body:has(.lw) [class*="viewArea"] {
           'section',
           { className: 'lw-card lw-stage-in' },
           h('div', { className: 'lw-sect' }, h('h2', { className: 'lw-h' }, t('status.offline')), h('p', { className: 'lw-p' }, t('gate.retryBody'))),
-          h('div', { className: 'lw-actions' }, h(Button, { variant: 'primary', size: 'sm', onClick: refreshHealth }, t('status.recheck'))),
+          h('div', { className: 'lw-actions' }, h(Button, { variant: 'primary', size: 'sm', onClick: forceRefreshHealth }, t('status.recheck'))),
         )
       } else if (!connected && !preserveWorkspaceOnAuthDrop) {
-        content = h(ConnectGate, { health, t, onRecheck: refreshHealth, onToast: showToast })
+        content = h(ConnectGate, { health, t, onRecheck: forceRefreshHealth, onToast: showToast })
       } else if (stage === 'pick') {
         const planning = busy === 'plan'
         const primaryScenes = SCENARIOS.filter((s) => s.primary)
@@ -6978,6 +7883,9 @@ body:has(.lw) [class*="viewArea"] {
           setSentence(draft.sentence || '')
           setTweakText('')
           setShowDetails(false)
+          setBuildSamples(true)
+          setBuildKanban(true)
+          setEditingBaseTitle(false)
           setError(null)
           setStage('preview')
         }
@@ -7216,7 +8124,41 @@ body:has(.lw) [class*="viewArea"] {
               h(
                 'div',
                 { className: 'lw-preview-head' },
-                h('h2', { className: 'lw-preview-title' }, plan.baseName || t('preview.title')),
+                editingBaseTitle
+                  ? h('input', {
+                      className: 'lw-preview-title-input',
+                      type: 'text',
+                      autoFocus: true,
+                      value: baseTitleDraft,
+                      onChange: (e) => setBaseTitleDraft(e.target.value),
+                      onBlur: () => {
+                        renamePreviewBaseName(baseTitleDraft)
+                        setEditingBaseTitle(false)
+                      },
+                      onKeyDown: (e) => {
+                        if (e.isComposing || e.keyCode === 229) return
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          renamePreviewBaseName(baseTitleDraft)
+                          setEditingBaseTitle(false)
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          setEditingBaseTitle(false)
+                        }
+                      },
+                    })
+                  : h(
+                      'h2',
+                      {
+                        className: 'lw-preview-title is-editable',
+                        title: t('preview.renameHint'),
+                        onClick: () => {
+                          setBaseTitleDraft(plan.baseName || t('preview.title'))
+                          setEditingBaseTitle(true)
+                        },
+                      },
+                      plan.baseName || t('preview.title'),
+                    ),
                 plan.intro ? h('p', { className: 'lw-p' }, plan.intro) : null,
                 h(
                   'div',
@@ -7224,22 +8166,72 @@ body:has(.lw) [class*="viewArea"] {
                   h('span', null, t('preview.draft')),
                   h('span', { className: 'lw-preview-sep' }, '·'),
                   h('span', null, `${totalCols} ${t('preview.cols')}`),
-                  totalRows > 0 ? h('span', { className: 'lw-preview-sep' }, '·') : null,
-                  totalRows > 0 ? h('span', null, `${totalRows} ${t('preview.rows')}`) : null,
-                  hasKanban ? h('span', { className: 'lw-preview-sep' }, '·') : null,
-                  hasKanban ? h('span', null, t('preview.kanban')) : null,
+                  totalRows > 0 && buildSamples ? h('span', { className: 'lw-preview-sep' }, '·') : null,
+                  totalRows > 0 && buildSamples ? h('span', null, `${totalRows} ${t('preview.rows')}`) : null,
+                  hasKanban && buildKanban ? h('span', { className: 'lw-preview-sep' }, '·') : null,
+                  hasKanban && buildKanban ? h('span', null, t('preview.kanban')) : null,
                   sourceAttachment && sourceAttachment.totalRows > 0 ? h('span', { className: 'lw-preview-sep' }, '·') : null,
                   sourceAttachment && sourceAttachment.totalRows > 0
-                    ? h('span', null, t('file.importBadge').replace('{n}', String(sourceAttachment.totalRows)))
+                    ? h(
+                        'span',
+                        null,
+                        sourceAttachment.truncatedRows > 0
+                          ? t('file.importTruncatedBadge')
+                              .replace('{total}', String(sourceAttachment.totalRows))
+                              .replace('{n}', String(sourceAttachment.importRows || sourceAttachment.totalRows))
+                          : t('file.importBadge').replace('{n}', String(sourceAttachment.totalRows)),
+                      )
                     : null,
                 ),
+                (!(sourceAttachment && sourceAttachment.totalRows > 0) && totalRows > 0) || hasKanban
+                  ? h(
+                      'div',
+                      { className: 'lw-preview-opts' },
+                      !(sourceAttachment && sourceAttachment.totalRows > 0) && totalRows > 0
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: `lw-preview-opt${buildSamples ? ' is-on' : ''}`,
+                              'aria-pressed': buildSamples,
+                              disabled: Boolean(busy),
+                              onClick: () => setBuildSamples((v) => !v),
+                            },
+                            h(Icon, { name: buildSamples ? 'check' : 'plus', size: 11 }),
+                            h('span', null, t('preview.optSample')),
+                          )
+                        : null,
+                      hasKanban
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: `lw-preview-opt${buildKanban ? ' is-on' : ''}`,
+                              'aria-pressed': buildKanban,
+                              disabled: Boolean(busy),
+                              onClick: () => setBuildKanban((v) => !v),
+                            },
+                            h(Icon, { name: buildKanban ? 'check' : 'plus', size: 11 }),
+                            h('span', null, t('preview.optKanban')),
+                          )
+                        : null,
+                    )
+                  : null,
               ),
-              plan.tables.map((table) =>
+              plan.tables.map((table, tableIdx) =>
                 h(
                   'div',
                   { key: table.name, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                   plan.tables.length > 1 ? h('div', { className: 'lw-meta' }, table.name) : null,
-                  h(PreviewTable, { table, t, refining: isRefining || isBuilding, changedSet }),
+                  h(PreviewTable, {
+                    table,
+                    t,
+                    refining: isRefining || isBuilding,
+                    changedSet,
+                    editable: !busy,
+                    onRenameField: (oldName, newName) => renamePreviewField(tableIdx, oldName, newName),
+                    onRemoveField: (fieldName) => removePreviewField(tableIdx, fieldName),
+                  }),
                 ),
               ),
               h(
@@ -7275,7 +8267,7 @@ body:has(.lw) [class*="viewArea"] {
                     'div',
                     { className: 'lw-preview-reply', role: 'status', 'aria-live': 'polite' },
                     h(Icon, { name: 'spark', size: 14, className: 'lw-preview-reply-ico' }),
-                    h('div', { className: 'lw-preview-reply-text' }, renderMarkdownContent(previewReply)),
+                    h('div', { className: 'lw-preview-reply-text' }, h(MarkdownView, { text: previewReply, variant: 'compact', t })),
                     h(
                       'button',
                       {
@@ -7436,8 +8428,8 @@ body:has(.lw) [class*="viewArea"] {
                                 const st = await authFetch(`${API}/connect/login/state`).then((r) => r.json()).catch(() => null)
                                 if (st && st.ok) {
                                   setSyncingAuth(false)
-                                  refreshHealth()
-                                  refreshScopes()
+                                  refreshHealth(true)
+                                  refreshScopes(true)
                                   const lastUser = [...history.slice(0, idx)].reverse().find((m) => m && m.role === 'user')
                                   if (lastUser && lastUser.text) applyAdjust(lastUser.text, { retryIndex: idx })
                                   return
@@ -7507,54 +8499,21 @@ body:has(.lw) [class*="viewArea"] {
               )
             }
 
-            const prevUser = msg.error
-              ? [...history.slice(0, idx)].reverse().find((m) => m && m.role === 'user')
-              : null
+            const hasPrevUser = msg.error
+              ? history.slice(0, idx).some((m) => m && m.role === 'user')
+              : false
+            const canActSkill = Boolean(msg.skillGuard && (msg.skillGuard.status === 'pending' || msg.skillGuard.status === 'failed'))
 
             return h(AssistantBubble, {
               key: idx,
               msg,
+              msgIdx: idx,
+              canRetry: hasPrevUser,
               busy,
               t,
-              onCancelSkill: msg.skillGuard && msg.skillGuard.status === 'pending'
-                ? () => {
-                    if (busy) return
-                    setHistory((prev) => prev.map((m, i) => (
-                      i === idx && m.skillGuard ? { ...m, skillGuard: { ...m.skillGuard, status: 'cancelled' } } : m
-                    )))
-                  }
-                : null,
-              onConfirmSkill: msg.skillGuard && msg.skillGuard.status === 'pending'
-                ? async () => {
-                    if (busy) return
-                    const prevUser = [...history.slice(0, idx)].reverse().find((m) => m && m.role === 'user')
-                    setHistory((prev) => prev.map((m, i) => (
-                      i === idx && m.skillGuard ? { ...m, skillGuard: { ...m.skillGuard, status: 'done' } } : m
-                    )))
-                    setBusy('adjust')
-                    setAdjustError(null)
-                    try {
-                      const payload = await post('/adjust', {
-                        type: 'collab',
-                        confirmSkill: true,
-                        skillName: msg.skillGuard.skill,
-                        skillSteps: msg.skillGuard.steps,
-                        instruction: prevUser?.text || '',
-                        lang: activeLang,
-                        model: selectedModel ? selectedModel.id : undefined,
-                        provider: selectedModel ? selectedModel.provider : undefined,
-                      })
-                      if (alive.current) await finishAdjust(payload)
-                    } catch (err) {
-                      if (alive.current) {
-                        setHistory((prev) => [...prev, { role: 'assistant', text: humanize(err instanceof Error ? err.message : String(err), t), error: true }])
-                      }
-                    } finally {
-                      if (alive.current) setBusy(null)
-                    }
-                  }
-                : null,
-              onRetry: prevUser ? () => applyAdjust(prevUser.text, { retryIndex: idx }) : null,
+              onCancelSkillAt: canActSkill ? handleCancelSkillAt : null,
+              onConfirmSkillAt: canActSkill ? handleConfirmSkillAt : null,
+              onRetryAt: hasPrevUser ? handleRetryAt : null,
             })
           }),
           busy === 'adjust'
@@ -7571,13 +8530,19 @@ body:has(.lw) [class*="viewArea"] {
                     h(
                       'span',
                       { className: 'lw-thinking-label' },
-                      liveStage === 'building_preview'
-                        ? t('busy.buildingPreview')
-                        : liveStage === 'planning_table'
-                          ? t('busy.planningTable')
-                          : liveStage === 'writing'
-                            ? t('busy.writing')
-                            : t('busy.thinking'),
+                      liveStatusText
+                        ? liveStatusText
+                        : liveStage === 'building_preview'
+                          ? t('busy.buildingPreview')
+                          : liveStage === 'planning_table'
+                            ? t('busy.planningTable')
+                            : liveStage === 'reading_schema'
+                              ? t('busy.readingSchema')
+                              : liveStage === 'applying_changes'
+                                ? t('busy.applyingChanges')
+                                : liveStage === 'writing'
+                                  ? t('busy.writing')
+                                  : t('busy.thinking'),
                     ),
                   ),
                   liveReasoning
@@ -7597,8 +8562,8 @@ body:has(.lw) [class*="viewArea"] {
                     ? h(
                         'div',
                         { className: 'lw-msg-text', style: { marginTop: 4 } },
-                        renderMarkdownContent(liveReply),
-                        h('span', { className: 'lw-stream-cursor', 'aria-hidden': true }),
+                        h(MarkdownView, { text: liveReply, streaming: true, variant: 'body', t }),
+                        !NativeMarkdownText ? h('span', { className: 'lw-stream-cursor', 'aria-hidden': true }) : null,
                       )
                     : null,
                   liveStage === 'planning_table' || liveStage === 'building_preview'
@@ -7806,6 +8771,20 @@ body:has(.lw) [class*="viewArea"] {
                     },
                     h(Icon, { name: 'arrowUpRight', size: 13 }),
                   ),
+                  history.length > 0
+                    ? h(
+                        Button,
+                        {
+                          variant: 'ghost',
+                          size: 'sm',
+                          iconOnly: true,
+                          title: t('view.clearTip'),
+                          'aria-label': t('view.clearTip'),
+                          onClick: clearChat,
+                        },
+                        h(Icon, { name: 'trash', size: 13 }),
+                      )
+                    : null,
                 )
               : h(
                   'div',
@@ -7832,8 +8811,9 @@ body:has(.lw) [class*="viewArea"] {
             h(
               'div',
               {
+                ref: splitPaneRef,
                 className: `lw-ws-left ${showSplit ? 'is-split' : 'is-full'}${isEasingSplit ? ' is-easing' : ''}${!showChatPane ? ' is-hidden' : ''}`,
-                style: showSplit ? { width: Math.min(splitWidth, Math.max(280, containerWidth - 300)) } : undefined,
+                style: showSplit ? { width: `min(${splitWidth}px, max(280px, calc(100% - 300px)))` } : undefined,
               },
               chatFeed,
               adjustBlock,
@@ -7874,7 +8854,7 @@ body:has(.lw) [class*="viewArea"] {
         'div',
         {
           ref: rootRef,
-          className: `lw${isWorkspace ? ' is-workspace' : ''}${isCompact ? ' is-compact' : ''}${isNarrow ? ' is-narrow' : ''}`,
+          className: `lw${isWorkspace ? ' is-workspace' : ''}${isCompact ? ' is-compact' : ''}${isNarrow ? ' is-narrow' : ''}${isConvView ? ' is-conv-view' : ''}`,
           'data-theme': theme,
         },
         isWorkspace

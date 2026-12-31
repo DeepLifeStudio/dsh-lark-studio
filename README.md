@@ -123,7 +123,7 @@ DeepSeek Harness 的飞书插件。底层集成飞书官方 [`lark-cli`](https:/
 
 ### 前置条件
 
-- DeepSeek Harness `>= 0.2.2-rc.1 < 0.3.0-0`
+- DeepSeek Harness `>= 0.2.2-rc.1 < 0.5.0-0`
 
 > 普通用户无需预先在终端安装 Node.js 或 `lark-cli`：插件已声明并托管 `@larksuite/cli` 依赖，首次打开工作台时会自动完成准备与配置。
 
